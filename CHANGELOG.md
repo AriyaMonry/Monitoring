@@ -3,6 +3,44 @@
 All notable changes to Auto-Monitoring are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and versions follow semver.
 
+## [2.0.0] - 2026-10-23
+
+### Added
+- Professional application logging with a consistent ISO-8601 format:
+  timestamp, level, logger name, process ID, and message.
+- Configurable log level through the new `[logging]` section in
+  `/etc/auto-monitoring/config.ini`; supported levels are `DEBUG`, `INFO`,
+  `WARNING`, `ERROR`, and `CRITICAL`.
+- Process and worker-thread crash hooks that write uncaught exception tracebacks
+  to the logger before termination.
+- Explicit monitoring-cycle completion logs: successful cycles are `INFO`,
+  degraded cycles are `WARNING`, and cycle crashes include a traceback.
+- Explicit `StandardOutput=journal`, `StandardError=journal`, and
+  `SyslogIdentifier=auto-monitoring` settings in the systemd unit.
+- Independent logging tests covering formatting, invalid levels, and crash
+  traceback visibility.
+
+### Changed
+- Split the monitoring executable (`monitor.py`) from the installation lifecycle
+  (`install.py`) and exposed configuration through `auto_monitoring.config`.
+- Moved the implementation into the importable `auto_monitoring` package while
+  keeping `Auto-Monitoring.py` as a compatibility launcher.
+- Added independent test files under `tests/` so configuration, monitoring, and
+  CLI boundaries can be checked without running the installer or daemon.
+- Updated the application version to `2.0.0`.
+
+### Operational behavior
+- Existing configuration files without `[logging]` continue to work and default
+  to `INFO` logging.
+- The service continues to use `Restart=on-failure`; crashes are now visible in
+  the journal with a complete traceback before systemd restarts the process.
+- No application log file or third-party logging dependency was introduced;
+  systemd journal remains the single managed log destination.
+
+### Verification
+- `python3 -m unittest discover -v` passes all project tests.
+- `python3 Auto-Monitoring.py selftest` passes the deterministic built-in suite.
+
 ## [1.1.1] - 2026-10-21
 
 ### Changed
