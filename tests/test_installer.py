@@ -350,6 +350,64 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(runtime.install(non_interactive=True), 0)
         self.assertEqual(deps.call_args.args[0], cfg)
 
+    def test_interactive_install_then_rerun_reuses_saved_values(self):
+        deps = self.dependency_gate()
+        def configure(prompt):
+            if prompt.startswith("Alert backend"):
+                return "webhook"
+            if prompt.startswith("Webhook URL"):
+                return "https://example.invalid/alerts"
+            if prompt.startswith("Minimum network errors"):
+                return "25"
+            return ""
+        with mock.patch("builtins.input", side_effect=configure), \
+             mock.patch.object(runtime.getpass, "getpass", return_value="saved-secret"):
+            self.assertEqual(runtime.install(), 0)
+        saved = runtime.load_config(self.config)
+        self.assertEqual(saved["monitoring"]["network_error_min"], 25)
+        self.assertEqual(saved["alerts"]["webhook_bearer_token"], "saved-secret")
+        with mock.patch("builtins.input", return_value="") as prompts, \
+             mock.patch.object(runtime.getpass, "getpass", side_effect=AssertionError("secret prompted")):
+            self.assertEqual(runtime.install(), 0)
+        prompts.assert_called_once()
+        self.assertEqual(runtime.load_config(self.config), saved)
+        self.assertEqual(deps.call_count, 2)
+        self.assertEqual(deps.call_args.args[0], saved)
+
+    def test_interactive_rerun_retries_choice_and_edits_saved_values(self):
+        cfg = runtime.default_config()
+        cfg["alerts"].update(backend="telegram", telegram_bot_token="saved-secret", telegram_chat_id="123")
+        runtime.write_config(cfg, self.config)
+        self.dependency_gate()
+        choices = iter(["maybe", "yes"])
+        thresholds = iter(["invalid", "93"])
+        def configure(prompt):
+            if prompt.startswith("Change saved configuration?"):
+                return next(choices)
+            if prompt.startswith("Cpu threshold"):
+                return next(thresholds)
+            return ""
+        with mock.patch("builtins.input", side_effect=configure), \
+             mock.patch.object(runtime.getpass, "getpass", return_value=""):
+            self.assertEqual(runtime.install(), 0)
+        cfg["thresholds"]["cpu"] = 93
+        self.assertEqual(runtime.load_config(self.config), cfg)
+        self.assertIsNone(next(choices, None))
+        self.assertIsNone(next(thresholds, None))
+
+    def test_eof_during_edit_keeps_saved_configuration(self):
+        cfg = runtime.default_config()
+        cfg["alerts"].update(backend="webhook", webhook_url="https://example.invalid")
+        runtime.write_config(cfg, self.config)
+        saved = self.config.read_bytes()
+        deps = self.dependency_gate()
+        with mock.patch("builtins.input", side_effect=["yes", EOFError]):
+            with self.assertRaisesRegex(runtime.AgentError, "end of input"):
+                runtime.install()
+        self.assertEqual(self.config.read_bytes(), saved)
+        deps.assert_not_called()
+        self.user.assert_not_called()
+
     def test_invalid_existing_config_aborts_before_dependency_mutation(self):
         self.etc.mkdir()
         self.config.write_text("not an ini file")
@@ -487,6 +545,171 @@ class InstallerTests(unittest.TestCase):
         self.state_chown.assert_not_called()
 
     original_install_service_user = staticmethod(runtime.install_service_user)
+
+
+class ConfigPromptTests(unittest.TestCase):
+    def setUp(self):
+        self.output = io.StringIO()
+        self.stdout = mock.patch("sys.stdout", self.output)
+        self.stdout.start()
+        self.addCleanup(self.stdout.stop)
+
+    def prompt(self, existing=None, responses=None, secrets=()):
+        answers = {label: iter(values) for label, values in (responses or {}).items()}
+        self.prompts = []
+        def answer(prompt):
+            self.prompts.append(prompt)
+            for label, values in answers.items():
+                if prompt.startswith(label):
+                    return next(values)
+            return ""
+        with mock.patch("builtins.input", side_effect=answer), \
+             mock.patch.object(runtime.getpass, "getpass", side_effect=secrets) as secret_input:
+            cfg = runtime.prompt_for_install_config(existing)
+        self.prompts.extend(call.args[0] for call in secret_input.call_args_list)
+        for label, values in answers.items():
+            self.assertIsNone(next(values, None), f"unused answer for {label}")
+        return cfg
+
+    def test_all_configuration_options_can_be_set_and_round_trip(self):
+        responses = {f"Enable {key}?": ["yes"] for key in runtime.FEATURE_DEFAULTS}
+        responses.update({
+            "Cpu threshold": ["81"],
+            "Ram threshold": ["82"],
+            "Swap threshold": ["83"],
+            "Disk threshold": ["84"],
+            "Inode threshold": ["85"],
+            "Load average": ["160"],
+            "Swap activity": ["750"],
+            "Traffic daily": ["400"],
+            "Check interval": ["60"],
+            "Persistence samples": ["4"],
+            "Recovery minutes": ["15"],
+            "Aggregation window": ["6"],
+            "UDP ephemeral": ["65536"],
+            "Minimum network errors": ["30"],
+            "Count traffic on physical": ["no"],
+            "Ignore interfaces": ["lo,veth*"],
+            "Ignore listening ports": ["tcp *:5432,udp *:51820"],
+            "Log level": ["debug"],
+            "Alert backend": ["webhook"],
+            "Webhook URL": ["https://example.invalid/alerts"],
+        })
+        cfg = self.prompt(responses=responses, secrets=["test-secret"])
+        expected = runtime.default_config()
+        expected["features"] = dict.fromkeys(runtime.FEATURE_DEFAULTS, True)
+        expected["thresholds"].update(
+            cpu=81, ram=82, swap=83, disk=84, inode=85, load_percent=160,
+            swap_rate_pages_per_s=750, traffic_gb_daily=400,
+        )
+        expected["monitoring"].update(
+            check_interval_seconds=60, persistence_samples=4, recovery_minutes=15,
+            aggregation_window_hours=6, udp_ephemeral_port_min=65536, network_error_min=30,
+            traffic_physical_only=False, ignore_interfaces="lo,veth*",
+            port_ignore_patterns="tcp *:5432,udp *:51820",
+        )
+        expected["logging"]["level"] = "DEBUG"
+        expected["alerts"].update(
+            backend="webhook", webhook_url="https://example.invalid/alerts", webhook_bearer_token="test-secret",
+        )
+        self.assertEqual(cfg, expected)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.ini"
+            runtime.write_config(cfg, path)
+            self.assertEqual(runtime.load_config(path), expected)
+
+    def test_enter_preserves_all_saved_values_and_hides_secrets(self):
+        for backend in ("telegram", "webhook"):
+            with self.subTest(backend=backend):
+                cfg = runtime.default_config()
+                cfg["features"]["load"] = True
+                cfg["thresholds"]["swap_rate_pages_per_s"] = 1234
+                cfg["monitoring"].update(traffic_physical_only=False, port_ignore_patterns="tcp *:22")
+                cfg["logging"]["level"] = "WARNING"
+                cfg["alerts"].update(
+                    backend=backend, telegram_bot_token="telegram-secret", telegram_chat_id="-123",
+                    webhook_url="https://example.invalid", webhook_bearer_token="bearer-secret",
+                )
+                self.assertEqual(self.prompt(cfg, secrets=[""]), cfg)
+                visible = self.output.getvalue() + "".join(self.prompts)
+                self.assertNotIn("telegram-secret", visible)
+                self.assertNotIn("bearer-secret", visible)
+                self.assertIn("[configured]", visible)
+
+    def test_invalid_values_retry_without_losing_other_answers(self):
+        cfg = self.prompt(responses={
+            "Enable cpu?": ["maybe", "off"],
+            "Swap activity": ["0", "not-a-number", "1200"],
+            "Minimum network errors": ["-1", "1000000001", "0"],
+            "Count traffic on physical": ["invalid", "yes"],
+            "Log level": ["verbose", "error"],
+            "Alert backend": ["email", "stdout"],
+        })
+        self.assertFalse(cfg["features"]["cpu"])
+        self.assertEqual(cfg["thresholds"]["swap_rate_pages_per_s"], 1200)
+        self.assertEqual(cfg["monitoring"]["network_error_min"], 0)
+        self.assertTrue(cfg["monitoring"]["traffic_physical_only"])
+        self.assertEqual(cfg["logging"]["level"], "ERROR")
+
+    def test_telegram_requires_token_and_chat_id_before_continuing(self):
+        cfg = self.prompt(responses={
+            "Alert backend": ["telegram"],
+            "Telegram chat ID": ["", "-123456"],
+        }, secrets=["", "test-token"])
+        self.assertEqual(cfg["alerts"]["telegram_bot_token"], "test-token")
+        self.assertEqual(cfg["alerts"]["telegram_chat_id"], "-123456")
+        self.assertIn("Telegram bot token is required", self.output.getvalue())
+        self.assertIn("Telegram chat ID is required", self.output.getvalue())
+
+    def test_webhook_retries_empty_and_invalid_urls(self):
+        cfg = self.prompt(responses={
+            "Alert backend": ["webhook"],
+            "Webhook URL": ["", "not-a-url", "https://[invalid", "ftp://example.invalid", "https://example.invalid"],
+        }, secrets=["test-token"])
+        self.assertEqual(cfg["alerts"]["webhook_url"], "https://example.invalid")
+        self.assertEqual(cfg["alerts"]["webhook_bearer_token"], "test-token")
+
+    def test_optional_saved_values_can_be_cleared_without_mutating_original(self):
+        existing = runtime.default_config()
+        existing["monitoring"]["port_ignore_patterns"] = "tcp *:22"
+        existing["alerts"].update(
+            backend="webhook", webhook_url="https://example.invalid", webhook_bearer_token="saved-secret",
+        )
+        cfg = self.prompt(existing, responses={
+            "Ignore interfaces": ["-"],
+            "Ignore listening ports": ["-"],
+        }, secrets=["-"])
+        self.assertEqual(cfg["monitoring"]["ignore_interfaces"], "")
+        self.assertEqual(cfg["monitoring"]["port_ignore_patterns"], "")
+        self.assertEqual(cfg["alerts"]["webhook_bearer_token"], "")
+        self.assertEqual(existing["alerts"]["webhook_bearer_token"], "saved-secret")
+        self.assertEqual(existing["monitoring"]["port_ignore_patterns"], "tcp *:22")
+        self.assertEqual(existing["monitoring"]["ignore_interfaces"], runtime.MONITORING_DEFAULTS["ignore_interfaces"])
+
+    def test_webhook_url_can_be_corrected_to_https_without_restarting_setup(self):
+        cfg = self.prompt(responses={
+            "Cpu threshold": ["92"],
+            "Alert backend": ["webhook"],
+            "Webhook URL": ["http://example.invalid", "https://example.invalid"],
+        }, secrets=["test-secret", ""])
+        self.assertEqual(cfg["alerts"]["webhook_url"], "https://example.invalid")
+        self.assertEqual(cfg["alerts"]["webhook_bearer_token"], "test-secret")
+        self.assertEqual(cfg["thresholds"]["cpu"], 92)
+        self.assertNotIn("test-secret", self.output.getvalue() + "".join(self.prompts))
+
+    def test_http_webhook_requires_clearing_saved_bearer(self):
+        existing = runtime.default_config()
+        existing["alerts"].update(
+            backend="webhook", webhook_url="https://example.invalid", webhook_bearer_token="saved-secret",
+        )
+        cfg = self.prompt(existing, responses={
+            "Webhook URL": ["http://example.invalid", "", ""],
+        }, secrets=["", "new-secret", "-"])
+        self.assertEqual(cfg["alerts"]["webhook_url"], "http://example.invalid")
+        self.assertEqual(cfg["alerts"]["webhook_bearer_token"], "")
+        self.assertIn("requires an https://", self.output.getvalue())
+        self.assertNotIn("saved-secret", self.output.getvalue())
+        self.assertNotIn("new-secret", self.output.getvalue())
 
 
 class DependencyTests(unittest.TestCase):

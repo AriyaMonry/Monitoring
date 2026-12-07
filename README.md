@@ -103,7 +103,11 @@ We built this agent to respect your sleep. It uses stateful tracking to filter o
 
 ## ⚙️ Capabilities & Default Configurations
 
-Common settings are interactively configured during setup and saved to `/etc/auto-monitoring/config.ini`. Advanced settings, including `logging.level`, `traffic_physical_only`, and `port_ignore_patterns`, are edited directly in that file. A safe, secret-free template is available at `config.example.ini`. The file is re-read **every monitoring cycle** — edits apply without restarting the service.
+All configuration options are available in the interactive installer and saved to `/etc/auto-monitoring/config.ini`. This includes feature switches, thresholds, monitoring intervals and filters, the log level, and credentials for the selected Telegram or Webhook backend. Host information is detected automatically. Invalid answers are re-prompted, and required credentials must be supplied before setup continues.
+
+Run `sudo python3 install.py install` again to reuse or change saved settings. When asked `Change saved configuration?`, press Enter or answer `no` to continue with the saved settings; answer `yes` to edit them. During editing, Enter preserves each saved value, including hidden tokens. For optional interface/port ignore lists and the Webhook bearer token, enter `-` to clear the saved value. Configuration is saved when installation applies the settings; cancelling the prompts leaves the existing file unchanged. Service starts and unattended installation with `-y` reuse saved configuration without prompting.
+
+A safe, secret-free template is available at `config.example.ini`. You can also edit the configuration file directly. The file is re-read **every monitoring cycle** — edits apply without restarting the service.
 
 ### Resource Thresholds
 | Feature | Default | Description |
