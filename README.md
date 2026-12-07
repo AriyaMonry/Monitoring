@@ -17,13 +17,27 @@ Designed for DevOps engineers who hate alert fatigue. Auto-Monitoring tracks cri
 
 ## 🚀 Quick Start
 
-Run the interactive installer. It takes less than 60 seconds.
+Install directly from the public GitHub repository with one command:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AriyaMonry/Monitoring/main/install.sh | sudo bash
+```
+
+The installer downloads the current `main` source, checks the host, asks before installing any missing system packages, then collects and validates configuration. It installs and starts the hardened `systemd` service. Keep the terminal open to answer the configuration prompts.
+
+If you already cloned the repository, you can run the installer locally:
 
 ```bash
 sudo python3 install.py install
 ```
 
-*The installer collects and validates configuration, checks the selected features' prerequisites, creates the `systemd` service with a hardened sandbox, and applies least-privilege permissions.*
+For unattended installation, prepare `/etc/auto-monitoring/config.ini` first and pass the supported installer flags through the bootstrap script. For example:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AriyaMonry/Monitoring/main/install.sh | sudo bash -s -- --non-interactive --auto-install-deps
+```
+
+Use `--force` only if you intentionally want to proceed with the `stdout` alert backend or a failing test alert. The `stdout` backend sends no remote notifications.
 
 **All CLI commands:**
 
