@@ -4,3 +4,4 @@ state.json
 state.json.corrupt
 config.ini
 *.tmp
+.pytest_cache/

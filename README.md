@@ -7,6 +7,8 @@
 ![Zero Dependency](https://img.shields.io/badge/dependencies-0-success.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
+**Current release: `2.0.0`**
+
 Designed for DevOps engineers who hate alert fatigue. Auto-Monitoring tracks critical host metrics and operational events, utilizing smart persistence and cooldown logic to ensure you only get notified when something is actually broken. It monitors itself too: a blind probe or a hung daemon is alerted or restarted, never silent.
 
 > **Supported platforms:** any Linux distribution running systemd as PID 1 (Debian/Ubuntu, RHEL/CentOS/Alma/Rocky/Fedora, openSUSE). Alpine Linux is not supported (no systemd). On Arch, dependencies must be installed manually — the agent never runs `pacman -Sy` to avoid partial upgrades.
@@ -18,21 +20,24 @@ Designed for DevOps engineers who hate alert fatigue. Auto-Monitoring tracks cri
 Run the interactive installer. It takes less than 60 seconds.
 
 ```bash
-sudo python3 Auto-Monitoring.py install
+sudo python3 install.py install
 ```
 
-*The installer checks prerequisites, configures thresholds, creates the `systemd` service with a hardened sandbox, and applies least-privilege permissions.*
+*The installer collects and validates configuration, checks the selected features' prerequisites, creates the `systemd` service with a hardened sandbox, and applies least-privilege permissions.*
 
 **All CLI commands:**
 
 | Command | Purpose |
 | :--- | :--- |
-| `install` | Interactive installation (systemd unit, user, config) |
-| `uninstall` | Remove the service and `/opt` copy (keeps config and state for review) |
-| `run` | Start the monitoring daemon (used by the systemd unit) |
-| `check` | Run one monitoring cycle and exit (auto-drops to the service user when run as root) |
-| `test-alert` | Send one test alert through the configured backend |
-| `selftest` | Run the built-in deterministic test suite (no root/network needed) |
+| `install.py install` | Interactive installation (systemd unit, user, config) |
+| `install.py uninstall` | Remove the service and `/opt` copy (keeps config and state for review) |
+| `monitor.py run` | Start the monitoring daemon (used by the systemd unit) |
+| `monitor.py check` | Run one monitoring cycle and exit (auto-drops to the service user when run as root) |
+| `monitor.py test-alert` | Send one test alert through the configured backend |
+| `python3 -m unittest discover -v` | Run the isolated test files under `tests/` |
+
+The old `Auto-Monitoring.py` path remains as a compatibility launcher, but it
+does not contain the monitoring or installation implementation anymore.
 
 **Installer flags:**
 
@@ -42,6 +47,18 @@ sudo python3 Auto-Monitoring.py install
 | `--auto-install-deps` | Explicitly consent to installing missing packages (apt/dnf/zypper only) |
 | `--force` | Continue even if the test alert fails or the backend is `stdout` |
 | `--version` | Show agent version and state schema version |
+
+For unattended installation, prepare `/etc/auto-monitoring/config.ini` with a
+working Telegram or Webhook backend, then use `-y`. This mode never prompts.
+The `stdout` backend requires explicit interactive confirmation or `--force`;
+closed standard input cannot silently approve it. Missing packages are installed
+only with `--auto-install-deps`, after configuration has been validated.
+
+Installation stages the new code before stopping an existing service. A failed
+file replacement, service operation, or unforced test alert restores the previous
+managed files and service state. Packages and account/group changes are not
+rolled back. If recovery itself fails, the installer reports the retained backup
+location for manual recovery.
 
 ---
 
@@ -80,12 +97,13 @@ We built this agent to respect your sleep. It uses stateful tracking to filter o
 *   **Suppression (The Silence):** Once an incident is `Active`, duplicate alerts are suppressed. You get one notification, not a flood.
 *   **Recovery (The All-Clear):** An issue is only marked `Resolved` when the resource stays continuously healthy for a full Recovery Window (e.g., 10 continuous minutes).
 *   **Boot Grace:** After a reboot, NTP checks wait 5 minutes before judging time synchronization — a normal boot never emits a "Problem + Restored" pair.
+*   **Delivery limits:** the persistent retry queue holds up to 100 ordinary alerts for up to 24 hours. Overflow and expiry are counted, and one separate, coalesced loss-summary notice is retained until the backend accepts it. This makes dropped alerts visible; it does not recover their original contents or guarantee exactly-once delivery.
 
 ---
 
 ## ⚙️ Capabilities & Default Configurations
 
-All settings are interactively configured during setup and saved to `/etc/auto-monitoring/config.ini`. The file is re-read **every monitoring cycle** — edits apply without restarting the service.
+Common settings are interactively configured during setup and saved to `/etc/auto-monitoring/config.ini`. Advanced settings, including `logging.level`, `traffic_physical_only`, and `port_ignore_patterns`, are edited directly in that file. A safe, secret-free template is available at `config.example.ini`. The file is re-read **every monitoring cycle** — edits apply without restarting the service.
 
 ### Resource Thresholds
 | Feature | Default | Description |
@@ -121,6 +139,52 @@ All settings are interactively configured during setup and saved to `/etc/auto-m
 
 ---
 
+## 🧾 Logging, Diagnostics & Crash Visibility
+
+Version `2.0.0` adds a consistent application logger designed for both local
+execution and `systemd`:
+
+* Logs are written to stderr with an ISO-8601 timestamp, severity, logger name,
+  process ID, and message. Under `systemd`, they are collected by the journal
+  with the identifier `auto-monitoring`.
+* The logging level is configurable in `/etc/auto-monitoring/config.ini`:
+
+  ```ini
+  [logging]
+  ; DEBUG, INFO, WARNING, ERROR, or CRITICAL
+  level = INFO
+  ```
+
+* A normal cycle writes an `INFO` completion record. A degraded cycle (one or
+  more probes failed, or state persistence failed) writes a `WARNING` record.
+  A crashed cycle writes the full traceback at `ERROR` level. Systemd `STATUS`
+  distinguishes healthy and degraded monitoring; watchdog pings indicate
+  liveness only. Three consecutive failed cycles exit nonzero so
+  `Restart=on-failure` can restart the agent. A successful cycle resets the
+  failure counter.
+* Uncaught process and worker-thread exceptions are captured by a crash hook at
+  `CRITICAL` level before the process exits. The systemd unit uses
+  `Restart=on-failure`, so an unexpected process crash is both visible in logs
+  and automatically restarted.
+
+Useful diagnostic commands:
+
+```bash
+# Follow all monitor logs
+journalctl -u auto-monitoring -f -o short-iso
+
+# Show only warnings and errors from this service
+journalctl -u auto-monitoring -p warning..alert --since "1 hour ago"
+
+# Show the last crash traceback
+journalctl -u auto-monitoring -p err..alert -n 100 --no-pager
+```
+
+The test alert and `monitor.py check` commands also report command failures to
+the same logger before returning a non-zero exit code.
+
+---
+
 ## 🔐 Security & Hardening
 
 * **Least privilege:** the `auto-monitoring` system user has no shell and only the `systemd-journal` supplementary group — it reads journals, not `/var/log/*`.
@@ -132,7 +196,18 @@ All settings are interactively configured during setup and saved to `/etc/auto-m
 
 ---
 
-## ⚠️ Upgrading from pre-1.1.0
+## ⚠️ Upgrading from pre-2.0.0
+
+* **Logging configuration:** existing configurations without a `[logging]`
+  section remain valid and automatically use `level = INFO`.
+* **New log destination:** the service writes to the systemd journal instead of
+  creating an unmanaged application log file. This avoids duplicate rotation
+  policies and keeps crash tracebacks with the service lifecycle.
+* **Executable split:** new installations use `monitor.py` for monitoring and
+  `install.py` for installation. The old `Auto-Monitoring.py` launcher remains
+  available for compatibility.
+
+### Previous 1.1.x upgrade notes
 
 * **Traffic accounting changed:** traffic is now counted on physical interfaces only. On your first post-upgrade day the totals will look smaller — that is the fix for double-counting, not data loss. Set `traffic_physical_only = false` in `[monitoring]` to restore the legacy behavior.
 * **Port keys normalized:** wildcard listeners (`0.0.0.0:22`, `[::]:443`) are stored as `*:22` / `*:443`; existing state is migrated automatically and no bogus "port changed" alert fires.
@@ -157,17 +232,17 @@ journalctl -u auto-monitoring -f
 
 **Force a manual health check cycle:**
 ```bash
-sudo /usr/bin/python3 /opt/auto-monitoring/Auto-Monitoring.py check
+sudo /usr/bin/python3 /opt/auto-monitoring/monitor.py check
 ```
 
 **Test your Telegram/Webhook integration:**
 ```bash
-sudo /usr/bin/python3 /opt/auto-monitoring/Auto-Monitoring.py test-alert
+sudo /usr/bin/python3 /opt/auto-monitoring/monitor.py test-alert
 ```
 
 **Verify the agent's own test suite passes on this host:**
 ```bash
-/usr/bin/python3 /opt/auto-monitoring/Auto-Monitoring.py selftest
+python3 -m unittest discover -v
 ```
 
 **Restart the agent (e.g., after a config edit):**
@@ -178,6 +253,6 @@ sudo systemctl restart auto-monitoring
 
 **Remove everything (service + /opt copy):**
 ```bash
-sudo python3 Auto-Monitoring.py uninstall
+sudo python3 install.py uninstall
 ```
 *Keeps `/etc/auto-monitoring/config.ini` and `/var/lib/auto-monitoring/` for review; remove them manually if no longer needed.*
