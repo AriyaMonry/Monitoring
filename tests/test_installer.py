@@ -1,0 +1,537 @@
+import errno
+import io
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest import mock
+
+from auto_monitoring import runtime
+
+
+class InstallerTests(unittest.TestCase):
+    """All paths are temporary and every external command is intercepted."""
+
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.source = self.root / "source"
+        self.source.mkdir()
+        (self.source / "auto_monitoring").mkdir()
+        (self.source / "auto_monitoring" / "runtime.py").write_text("new package")
+        (self.source / "monitor.py").write_text("new entrypoint")
+        self.install_root = self.root / "installed"
+        self.etc = self.root / "etc"
+        self.state = self.root / "state"
+        self.units = self.root / "units"
+        self.units.mkdir()
+        self.config = self.etc / "config.ini"
+        self.unit = self.units / runtime.SERVICE_NAME
+        self.commands = []
+        self.enabled = "not-found"
+        self.active = "unknown"
+        self.failure = None
+        self.failed = False
+        self.start_hook = None
+        paths = {
+            "INSTALL_ROOT": self.install_root,
+            "ETC_ROOT": self.etc,
+            "CONFIG_PATH": self.config,
+            "STATE_DIR": self.state,
+            "STATE_PATH": self.state / "state.json",
+            "LOCK_PATH": self.state / "state.lock",
+            "PROJECT_ROOT": self.source,
+            "MONITOR_ENTRYPOINT": self.source / "monitor.py",
+        }
+        self.stack.enter_context(mock.patch.multiple(runtime, **paths))
+        self.stack.enter_context(mock.patch.object(runtime, "Path", side_effect=self.redirect_path))
+        self.stack.enter_context(mock.patch.object(runtime.os, "geteuid", return_value=0))
+        self.stack.enter_context(mock.patch.object(runtime.os, "chown"))
+        self.state_chown = self.stack.enter_context(mock.patch.object(runtime.os, "fchown"))
+        self.stack.enter_context(mock.patch.object(runtime, "_lookup_service_uid_gid", return_value=(123, 456)))
+        self.stack.enter_context(mock.patch.object(runtime, "_systemd_running", return_value=True))
+        self.stack.enter_context(mock.patch.object(runtime, "_set_service_ownership"))
+        self.stack.enter_context(mock.patch.object(runtime, "_enforce_config_ownership"))
+        self.user = self.stack.enter_context(mock.patch.object(runtime, "install_service_user"))
+        self.stack.enter_context(mock.patch.object(runtime, "run_command", side_effect=self.command))
+        self.sender = self.stack.enter_context(mock.patch.object(runtime, "AlertSender"))
+        self.sender.return_value.deliver.return_value = True
+        self.stack.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
+        self.stack.enter_context(mock.patch("sys.stderr", new_callable=io.StringIO))
+
+    def redirect_path(self, value, *args):
+        if value == "/etc/systemd/system":
+            return self.units
+        return Path(value, *args)
+
+    def command(self, args, **kwargs):
+        self.assertEqual(args[0], "systemctl", "unexpected real-system command")
+        self.commands.append(args[1:])
+        action = args[1]
+        if self.failure == action and not self.failed:
+            self.failed = True
+            return subprocess.CompletedProcess(args, 1, "", "injected failure")
+        output = ""
+        code = 0
+        if action == "is-enabled":
+            output = self.enabled
+            code = 0 if self.enabled.startswith("enabled") else 4 if self.enabled == "not-found" else 1
+        elif action == "is-active":
+            output = self.active
+            code = 0 if self.active == "active" else 3
+        elif action == "stop":
+            self.active = "inactive"
+        elif action == "disable":
+            self.enabled = "disabled"
+        elif action == "enable":
+            self.enabled = "enabled-runtime" if "--runtime" in args else "enabled"
+        elif action in {"restart", "start"}:
+            self.active = "active"
+            if self.start_hook:
+                self.start_hook()
+        return subprocess.CompletedProcess(args, code, output, "")
+
+    def existing_install(self, enabled="enabled", active="active"):
+        self.enabled, self.active = enabled, active
+        self.install_root.mkdir()
+        package = self.install_root / "auto_monitoring"
+        package.mkdir()
+        (package / "runtime.py").write_text("old package")
+        (self.install_root / "monitor.py").write_text("old entrypoint")
+        (self.install_root / "unrelated").write_text("keep")
+        self.etc.mkdir()
+        runtime.write_config(runtime.default_config(), self.config)
+        self.config.chmod(0o600)
+        self.unit.write_text("old unit")
+        self.state.mkdir()
+        (self.state / "state.json").write_text('{"old": true}')
+        (self.state / "state.lock").write_text("old lock")
+        (self.state / "unrelated").write_text("keep state")
+        self.old_config = self.config.read_bytes()
+
+    def assert_restored(self, enabled="enabled", active="active"):
+        self.assertEqual((self.install_root / "auto_monitoring" / "runtime.py").read_text(), "old package")
+        self.assertEqual((self.install_root / "monitor.py").read_text(), "old entrypoint")
+        self.assertEqual(self.config.read_bytes(), self.old_config)
+        self.assertEqual(self.config.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.unit.read_text(), "old unit")
+        self.assertEqual((self.state / "state.json").read_text(), '{"old": true}')
+        self.assertEqual((self.state / "unrelated").read_text(), "keep state")
+        self.assertEqual((self.install_root / "unrelated").read_text(), "keep")
+        self.assertEqual((self.enabled, self.active), (enabled, active))
+        self.assertEqual(list(self.root.glob(".auto-monitoring-install-*")), [])
+
+    def dependency_gate(self):
+        return self.stack.enter_context(mock.patch.object(runtime, "ensure_dependencies", return_value=(True, "ok")))
+
+    def test_noninteractive_stdout_never_prompts_or_mutates(self):
+        deps = self.dependency_gate()
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")), \
+             mock.patch.object(runtime, "_ask_continue", side_effect=AssertionError("confirmation prompted")):
+            with self.assertRaises(runtime.AgentError):
+                runtime.install(non_interactive=True, auto_install_deps=True)
+        deps.assert_not_called()
+        self.user.assert_not_called()
+        self.assertFalse(self.config.exists())
+
+    def test_eof_aborts_fresh_interactive_install_before_dependencies(self):
+        deps = self.dependency_gate()
+        with mock.patch("builtins.input", side_effect=EOFError):
+            with self.assertRaisesRegex(runtime.AgentError, "end of input"):
+                runtime.install(auto_install_deps=True)
+        deps.assert_not_called()
+        self.user.assert_not_called()
+
+    def test_stdout_requires_explicit_tty_confirmation(self):
+        deps = self.dependency_gate()
+        with mock.patch.object(runtime, "prompt_for_install_config", return_value=runtime.default_config()), \
+             mock.patch("sys.stdin.isatty", return_value=True), \
+             mock.patch("builtins.input", return_value="yes"), \
+             mock.patch.object(runtime, "_install_files") as transaction:
+            self.assertEqual(runtime.install(), 0)
+        deps.assert_called_once()
+        transaction.assert_called_once()
+
+    def test_eof_at_stdout_confirmation_aborts(self):
+        deps = self.dependency_gate()
+        with mock.patch.object(runtime, "prompt_for_install_config", return_value=runtime.default_config()), \
+             mock.patch("sys.stdin.isatty", return_value=True), \
+             mock.patch("builtins.input", side_effect=EOFError):
+            with self.assertRaises(runtime.AgentError):
+                runtime.install()
+        deps.assert_not_called()
+
+    def test_non_tty_stdout_cannot_be_implicitly_accepted(self):
+        deps = self.dependency_gate()
+        with mock.patch.object(runtime, "prompt_for_install_config", return_value=runtime.default_config()), \
+             mock.patch("sys.stdin.isatty", return_value=False):
+            with self.assertRaises(runtime.AgentError):
+                runtime.install()
+        deps.assert_not_called()
+
+    def test_force_noninteractive_installs_without_input(self):
+        self.dependency_gate()
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            self.assertEqual(runtime.install(non_interactive=True, force=True), 0)
+        self.assertEqual((self.install_root / "auto_monitoring" / "runtime.py").read_text(), "new package")
+        self.assertEqual(self.active, "active")
+
+    def test_selected_configuration_reaches_dependency_check(self):
+        cfg = runtime.default_config()
+        cfg["alerts"].update(backend="telegram", telegram_bot_token="token", telegram_chat_id="123")
+        deps = self.dependency_gate()
+        with mock.patch.object(runtime, "prompt_for_install_config", return_value=cfg), \
+             mock.patch.object(runtime, "_install_files"):
+            runtime.install(auto_install_deps=True)
+        deps.assert_called_once_with(cfg, auto_install=True, for_install=True)
+
+    def test_invalid_configuration_never_installs_dependencies(self):
+        cfg = runtime.default_config()
+        cfg["alerts"]["backend"] = "telegram"
+        deps = self.dependency_gate()
+        with mock.patch.object(runtime, "prompt_for_install_config", return_value=cfg):
+            with self.assertRaises(ValueError):
+                runtime.install(auto_install_deps=True)
+        deps.assert_not_called()
+
+    def test_root_and_systemd_checks_remain_before_mutations(self):
+        deps = self.dependency_gate()
+        with mock.patch.object(runtime.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(runtime.AgentError, "root"):
+                runtime.install(non_interactive=True, force=True)
+        with mock.patch.object(runtime, "_systemd_running", return_value=False):
+            with self.assertRaisesRegex(runtime.AgentError, "systemd"):
+                runtime.install(non_interactive=True, force=True)
+        deps.assert_not_called()
+        self.user.assert_not_called()
+
+    def test_staging_failure_does_not_remove_old_package(self):
+        self.existing_install()
+        with mock.patch.object(runtime.shutil, "copytree", side_effect=OSError("copy failed")):
+            with self.assertRaises(OSError):
+                runtime._install_files(runtime.default_config(), True)
+        self.assert_restored()
+        self.user.assert_not_called()
+        self.assertFalse(any(cmd[0] == "stop" for cmd in self.commands))
+
+    def test_config_write_failure_restores_previous_installation(self):
+        self.existing_install()
+        def broken_write(cfg, path):
+            path.write_text("partial")
+            raise OSError("write failed")
+        with mock.patch.object(runtime, "write_config", side_effect=broken_write):
+            with self.assertRaises(OSError):
+                runtime._install_files(runtime.default_config(), True)
+        self.assert_restored()
+
+    def test_service_failures_restore_files_and_running_enabled_state(self):
+        self.existing_install()
+        for action in ("daemon-reload", "enable", "restart"):
+            with self.subTest(action=action):
+                self.failure, self.failed = action, False
+                with self.assertRaises(runtime.AgentError):
+                    runtime._install_files(runtime.default_config(), True)
+                self.assert_restored()
+
+    def test_disabled_inactive_service_is_not_started_during_rollback(self):
+        self.existing_install(enabled="disabled", active="inactive")
+        self.failure = "restart"
+        with self.assertRaises(runtime.AgentError):
+            runtime._install_files(runtime.default_config(), True)
+        self.assert_restored(enabled="disabled", active="inactive")
+        self.assertNotIn(["start", runtime.SERVICE_NAME], self.commands)
+
+    def test_runtime_enable_state_is_restored(self):
+        self.existing_install(enabled="enabled-runtime")
+        self.failure = "restart"
+        with self.assertRaises(runtime.AgentError):
+            runtime._install_files(runtime.default_config(), True)
+        self.assert_restored(enabled="enabled-runtime")
+
+    def test_failed_alert_rolls_back_before_starting_new_service(self):
+        self.existing_install()
+        cfg = runtime.default_config()
+        cfg["alerts"].update(backend="webhook", webhook_url="https://example.invalid")
+        self.sender.return_value.deliver.return_value = False
+        with self.assertRaisesRegex(runtime.AgentError, "test alert"):
+            runtime._install_files(cfg, False)
+        self.assert_restored()
+        self.assertNotIn(["restart", runtime.SERVICE_NAME], self.commands)
+
+    def test_force_allows_failed_alert(self):
+        cfg = runtime.default_config()
+        cfg["alerts"].update(backend="webhook", webhook_url="https://example.invalid")
+        self.sender.return_value.deliver.return_value = False
+        runtime._install_files(cfg, True)
+        self.assertEqual(self.active, "active")
+
+    def test_failed_first_install_removes_owned_files_preserving_unrelated(self):
+        self.install_root.mkdir()
+        (self.install_root / "unrelated").write_text("keep")
+        self.state.mkdir()
+        (self.state / "unrelated").write_text("keep")
+        self.failure = "restart"
+        with self.assertRaises(runtime.AgentError):
+            runtime._install_files(runtime.default_config(), True)
+        self.assertFalse((self.install_root / "auto_monitoring").exists())
+        self.assertFalse((self.install_root / "monitor.py").exists())
+        self.assertFalse(self.unit.exists())
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.etc.exists())
+        self.assertEqual((self.install_root / "unrelated").read_text(), "keep")
+        self.assertEqual((self.state / "unrelated").read_text(), "keep")
+
+    def test_failed_health_check_restores_state_written_by_new_daemon(self):
+        self.existing_install()
+        def unhealthy_start():
+            (self.state / "state.json").write_text("new incompatible state")
+            self.active = "failed"
+            self.start_hook = None
+        self.start_hook = unhealthy_start
+        with self.assertRaisesRegex(runtime.AgentError, "not active"):
+            runtime._install_files(runtime.default_config(), True)
+        self.assert_restored()
+
+    def test_in_place_source_is_staged_before_swap(self):
+        self.existing_install()
+        with mock.patch.object(runtime, "PROJECT_ROOT", self.install_root), \
+             mock.patch.object(runtime, "MONITOR_ENTRYPOINT", self.install_root / "monitor.py"):
+            runtime._install_files(runtime.default_config(), True)
+        self.assertEqual((self.install_root / "auto_monitoring" / "runtime.py").read_text(), "old package")
+        self.assertEqual((self.install_root / "monitor.py").read_text(), "old entrypoint")
+
+    def test_recovery_files_survive_when_stop_during_rollback_fails(self):
+        self.existing_install()
+        original_command = self.command
+        def commands(args, **kwargs):
+            if args[1] == "stop" and self.failed:
+                return subprocess.CompletedProcess(args, 1, "", "stop failed")
+            return original_command(args, **kwargs)
+        self.failure = "restart"
+        with mock.patch.object(runtime, "run_command", side_effect=commands):
+            with self.assertRaisesRegex(runtime.AgentError, "recovery files retained"):
+                runtime._install_files(runtime.default_config(), True)
+        recovery = list(self.root.glob(".auto-monitoring-install-*"))
+        self.assertEqual(len(recovery), 1)
+        self.assertEqual((recovery[0] / "old-package" / "runtime.py").read_text(), "old package")
+
+    def test_journal_group_usermod_failure_is_explicit(self):
+        with mock.patch.object(runtime, "run_command", side_effect=[
+            subprocess.CompletedProcess([], 0, "100", ""),
+            subprocess.CompletedProcess([], 1, "", "permission denied"),
+        ]), mock.patch.object(runtime, "_group_exists", return_value=True), \
+             mock.patch.object(runtime.shutil, "which", return_value="/usr/sbin/usermod"):
+            with self.assertRaisesRegex(runtime.AgentError, "journal.*permission denied"):
+                self.original_install_service_user()
+
+    def test_secret_input_eof_aborts_before_dependencies(self):
+        deps = self.dependency_gate()
+        cfg = runtime.default_config()
+        cfg["alerts"].update(backend="telegram", telegram_bot_token="old", telegram_chat_id="123")
+        with mock.patch.object(runtime, "default_config", return_value=cfg), \
+             mock.patch("builtins.input", return_value=""), \
+             mock.patch.object(runtime.getpass, "getpass", side_effect=EOFError):
+            with self.assertRaisesRegex(runtime.AgentError, "end of input"):
+                runtime.install(auto_install_deps=True)
+        deps.assert_not_called()
+
+    def test_existing_remote_configuration_is_loaded_without_prompting(self):
+        self.etc.mkdir()
+        cfg = runtime.default_config()
+        cfg["alerts"].update(backend="webhook", webhook_url="https://example.invalid")
+        runtime.write_config(cfg, self.config)
+        deps = self.dependency_gate()
+        with mock.patch("builtins.input", side_effect=AssertionError("prompted")), \
+             mock.patch.object(runtime.getpass, "getpass", side_effect=AssertionError("prompted")), \
+             mock.patch.object(runtime, "_install_files"):
+            self.assertEqual(runtime.install(non_interactive=True), 0)
+        self.assertEqual(deps.call_args.args[0], cfg)
+
+    def test_invalid_existing_config_aborts_before_dependency_mutation(self):
+        self.etc.mkdir()
+        self.config.write_text("not an ini file")
+        deps = self.dependency_gate()
+        with self.assertRaises(runtime.configparser.Error):
+            runtime.install(non_interactive=True, auto_install_deps=True)
+        deps.assert_not_called()
+
+    def test_user_setup_failure_preserves_old_installation(self):
+        self.existing_install()
+        self.user.side_effect = runtime.AgentError("group update failed")
+        with self.assertRaisesRegex(runtime.AgentError, "group update failed"):
+            runtime._install_files(runtime.default_config(), True)
+        self.assert_restored()
+
+    def test_unit_write_failure_after_package_swap_restores_old_code(self):
+        self.existing_install()
+        real_replace = Path.replace
+        def failed_replace(path, target):
+            if target == self.unit:
+                raise OSError("unit replacement failed")
+            return real_replace(path, target)
+        with mock.patch.object(Path, "replace", new=failed_replace):
+            with self.assertRaisesRegex(OSError, "unit replacement failed"):
+                runtime._install_files(runtime.default_config(), True)
+        self.assert_restored()
+
+    def test_initial_failed_health_check_cleans_service_created_state(self):
+        def unhealthy_start():
+            (self.state / "state.json").write_text("new state")
+            (self.state / "state.lock").write_text("")
+            (self.state / "unrelated").write_text("keep")
+            self.active = "failed"
+        self.start_hook = unhealthy_start
+        with self.assertRaisesRegex(runtime.AgentError, "not active"):
+            runtime._install_files(runtime.default_config(), True)
+        self.assertFalse(self.install_root.exists())
+        self.assertFalse(self.config.exists())
+        self.assertFalse((self.state / "state.json").exists())
+        self.assertFalse((self.state / "state.lock").exists())
+        self.assertEqual((self.state / "unrelated").read_text(), "keep")
+
+    def test_journal_group_requires_usermod(self):
+        with mock.patch.object(runtime, "run_command", return_value=subprocess.CompletedProcess([], 0, "100", "")), \
+             mock.patch.object(runtime, "_group_exists", return_value=True), \
+             mock.patch.object(runtime.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(runtime.AgentError, "usermod is required"):
+                self.original_install_service_user()
+
+    def test_unit_replacement_uses_destination_filesystem(self):
+        real_replace = Path.replace
+        unit_replacements = []
+        def cross_filesystem_replace(path, target):
+            target = Path(target)
+            # Model /etc/systemd/system as a separate mount from /opt.
+            if (path.parent == self.units) != (target.parent == self.units):
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            if target == self.unit:
+                unit_replacements.append(path)
+                self.assertEqual(path.parent, self.unit.parent)
+            return real_replace(path, target)
+        with mock.patch.object(Path, "replace", new=cross_filesystem_replace):
+            runtime._install_files(runtime.default_config(), True)
+        self.assertEqual(len(unit_replacements), 1)
+        self.assertEqual(self.unit.read_text(), runtime.unit_file_text())
+        self.assertEqual(self.unit.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(list(self.units.iterdir()), [self.unit])
+
+    def test_destination_unit_temporary_file_is_removed_on_failure(self):
+        self.existing_install()
+        self.user.side_effect = runtime.AgentError("user setup failed")
+        with self.assertRaisesRegex(runtime.AgentError, "user setup failed"):
+            runtime._install_files(runtime.default_config(), True)
+        self.assertEqual(list(self.units.iterdir()), [self.unit])
+        self.assert_restored()
+
+    def test_state_files_repaired_before_start_without_rewriting_bytes_or_schema(self):
+        self.existing_install()
+        paths = (self.state / "state.json", self.state / "state.lock")
+        paths[0].write_bytes(b'{ "version": 1, "unknown": [true] }\n')
+        paths[1].write_bytes(b"existing lock bytes\x00\n")
+        original_bytes = {path: path.read_bytes() for path in paths}
+        original_inodes = {path.stat().st_ino for path in paths}
+        for path in paths:
+            path.chmod(0o600)
+        repaired = set()
+        def record_chown(fd, uid, gid):
+            self.assertEqual((uid, gid), (123, 456))
+            repaired.add(os.fstat(fd).st_ino)
+        self.state_chown.side_effect = record_chown
+        def verify_before_start():
+            self.assertEqual(repaired, original_inodes)
+            for path in paths:
+                self.assertEqual(path.read_bytes(), original_bytes[path])
+                self.assertEqual(path.stat().st_mode & 0o777, 0o640)
+                self.assertIn(path.stat().st_ino, original_inodes)
+        self.start_hook = verify_before_start
+        runtime._install_files(runtime.default_config(), True)
+        verify_before_start()
+        self.assertEqual(self.state_chown.call_count, 2)
+
+    def test_state_repair_refuses_symlinks_without_touching_target(self):
+        self.state.mkdir()
+        target = self.root / "unrelated-target"
+        target.write_bytes(b"private bytes")
+        target.chmod(0o600)
+        for name in ("state.json", "state.lock"):
+            with self.subTest(name=name):
+                link = self.state / name
+                link.symlink_to(target)
+                with self.assertRaisesRegex(runtime.AgentError, "safely open state file"):
+                    runtime._repair_installed_state_files()
+                self.assertEqual(target.read_bytes(), b"private bytes")
+                self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+                self.state_chown.assert_not_called()
+                link.unlink()
+
+    def test_state_repair_failure_rolls_back_without_starting_new_service(self):
+        self.existing_install()
+        paths = (self.state / "state.json", self.state / "state.lock")
+        for path in paths:
+            path.chmod(0o600)
+        self.state_chown.side_effect = [None, OSError("ownership repair failed")]
+        with self.assertRaisesRegex(OSError, "ownership repair failed"):
+            runtime._install_files(runtime.default_config(), True)
+        self.assert_restored()
+        for path in paths:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(["restart", runtime.SERVICE_NAME], self.commands)
+
+    def test_missing_state_files_are_not_created_or_migrated_by_repair(self):
+        self.state.mkdir()
+        runtime._repair_installed_state_files()
+        self.assertEqual(list(self.state.iterdir()), [])
+        self.state_chown.assert_not_called()
+
+    original_install_service_user = staticmethod(runtime.install_service_user)
+
+
+class DependencyTests(unittest.TestCase):
+    def test_selected_features_and_https_backend_require_actual_tools_and_ca(self):
+        cfg = runtime.default_config()
+        cfg["features"] = {name: False for name in cfg["features"]}
+        cfg["features"].update(ssh_failures=True, time_sync=True)
+        cfg["alerts"].update(backend="telegram", telegram_bot_token="token", telegram_chat_id="123")
+        with mock.patch.object(runtime, "ensure_standard_path"), \
+             mock.patch.object(runtime.shutil, "which", side_effect=lambda tool: None if tool in {"journalctl", "timedatectl"} else "/bin/" + tool), \
+             mock.patch.object(runtime, "_has_ca_certificates", return_value=False), \
+             mock.patch.object(runtime, "install_missing_packages", return_value=(False, "mocked")) as packages:
+            ok, _ = runtime.ensure_dependencies(cfg, auto_install=True, for_install=True)
+        self.assertFalse(ok)
+        self.assertEqual(set(packages.call_args.args[0]), {"journalctl", "timedatectl", "ca-certificates"})
+
+    def test_listening_ports_requires_ss_when_proc_fallback_is_unreadable(self):
+        cfg = runtime.default_config()
+        cfg["features"] = {name: name == "listening_ports" for name in cfg["features"]}
+        with mock.patch.object(runtime, "_get_listening_ports_from_proc", return_value=None):
+            self.assertEqual(runtime.required_tools_for_config(cfg), ["ss"])
+        with mock.patch.object(runtime, "_get_listening_ports_from_proc", return_value=set()):
+            self.assertEqual(runtime.required_tools_for_config(cfg), [])
+
+    def test_installed_dependencies_are_checked_again(self):
+        cfg = runtime.default_config()
+        cfg["features"] = {name: False for name in cfg["features"]}
+        cfg["alerts"].update(backend="webhook", webhook_url="https://example.invalid")
+        with mock.patch.object(runtime, "ensure_standard_path"), \
+             mock.patch.object(runtime.shutil, "which", return_value="/bin/tool"), \
+             mock.patch.object(runtime, "_has_ca_certificates", return_value=False), \
+             mock.patch.object(runtime, "install_missing_packages", return_value=(True, "reported success")):
+            ok, detail = runtime.ensure_dependencies(cfg, auto_install=True, for_install=True)
+        self.assertFalse(ok)
+        self.assertIn("ca-certificates", detail)
+
+    def test_disabled_features_and_stdout_do_not_require_journal_or_ca(self):
+        cfg = runtime.default_config()
+        cfg["features"] = {name: False for name in cfg["features"]}
+        with mock.patch.object(runtime, "ensure_standard_path"), \
+             mock.patch.object(runtime.shutil, "which", return_value="/bin/tool"), \
+             mock.patch.object(runtime, "_has_ca_certificates") as ca:
+            self.assertTrue(runtime.ensure_dependencies(cfg, for_install=True)[0])
+        ca.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

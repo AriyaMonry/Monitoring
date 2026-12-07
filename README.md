@@ -23,7 +23,7 @@ Run the interactive installer. It takes less than 60 seconds.
 sudo python3 install.py install
 ```
 
-*The installer checks prerequisites, configures thresholds, creates the `systemd` service with a hardened sandbox, and applies least-privilege permissions.*
+*The installer collects and validates configuration, checks the selected features' prerequisites, creates the `systemd` service with a hardened sandbox, and applies least-privilege permissions.*
 
 **All CLI commands:**
 
@@ -47,6 +47,18 @@ does not contain the monitoring or installation implementation anymore.
 | `--auto-install-deps` | Explicitly consent to installing missing packages (apt/dnf/zypper only) |
 | `--force` | Continue even if the test alert fails or the backend is `stdout` |
 | `--version` | Show agent version and state schema version |
+
+For unattended installation, prepare `/etc/auto-monitoring/config.ini` with a
+working Telegram or Webhook backend, then use `-y`. This mode never prompts.
+The `stdout` backend requires explicit interactive confirmation or `--force`;
+closed standard input cannot silently approve it. Missing packages are installed
+only with `--auto-install-deps`, after configuration has been validated.
+
+Installation stages the new code before stopping an existing service. A failed
+file replacement, service operation, or unforced test alert restores the previous
+managed files and service state. Packages and account/group changes are not
+rolled back. If recovery itself fails, the installer reports the retained backup
+location for manual recovery.
 
 ---
 
@@ -85,12 +97,13 @@ We built this agent to respect your sleep. It uses stateful tracking to filter o
 *   **Suppression (The Silence):** Once an incident is `Active`, duplicate alerts are suppressed. You get one notification, not a flood.
 *   **Recovery (The All-Clear):** An issue is only marked `Resolved` when the resource stays continuously healthy for a full Recovery Window (e.g., 10 continuous minutes).
 *   **Boot Grace:** After a reboot, NTP checks wait 5 minutes before judging time synchronization — a normal boot never emits a "Problem + Restored" pair.
+*   **Delivery limits:** the persistent retry queue holds up to 100 ordinary alerts for up to 24 hours. Overflow and expiry are counted, and one separate, coalesced loss-summary notice is retained until the backend accepts it. This makes dropped alerts visible; it does not recover their original contents or guarantee exactly-once delivery.
 
 ---
 
 ## ⚙️ Capabilities & Default Configurations
 
-All settings are interactively configured during setup and saved to `/etc/auto-monitoring/config.ini`. A safe, secret-free template is available at `config.example.ini`. The file is re-read **every monitoring cycle** — edits apply without restarting the service.
+Common settings are interactively configured during setup and saved to `/etc/auto-monitoring/config.ini`. Advanced settings, including `logging.level`, `traffic_physical_only`, and `port_ignore_patterns`, are edited directly in that file. A safe, secret-free template is available at `config.example.ini`. The file is re-read **every monitoring cycle** — edits apply without restarting the service.
 
 ### Resource Thresholds
 | Feature | Default | Description |
@@ -143,9 +156,12 @@ execution and `systemd`:
   ```
 
 * A normal cycle writes an `INFO` completion record. A degraded cycle (one or
-  more probes failed) writes a `WARNING` record. A crashed cycle writes the full
-  traceback at `ERROR` level and the daemon continues so `systemd` can supervise
-  it.
+  more probes failed, or state persistence failed) writes a `WARNING` record.
+  A crashed cycle writes the full traceback at `ERROR` level. Systemd `STATUS`
+  distinguishes healthy and degraded monitoring; watchdog pings indicate
+  liveness only. Three consecutive failed cycles exit nonzero so
+  `Restart=on-failure` can restart the agent. A successful cycle resets the
+  failure counter.
 * Uncaught process and worker-thread exceptions are captured by a crash hook at
   `CRITICAL` level before the process exits. The systemd unit uses
   `Restart=on-failure`, so an unexpected process crash is both visible in logs

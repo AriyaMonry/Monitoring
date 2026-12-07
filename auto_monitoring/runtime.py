@@ -1549,19 +1549,55 @@ class AlertSender:
             return False
 
 
+def _outbox_loss_state(
+    state: dict[str, Any], now: float, *, overflow: int = 0, expired: int = 0
+) -> dict[str, Any]:
+    """Maintain bounded loss accounting and one non-expiring, coalesced notice."""
+    loss = state.get("outbox_loss")
+    if not isinstance(loss, dict):
+        loss = {}
+        state["outbox_loss"] = loss
+    for key in ("overflow", "expired", "pending_overflow", "pending_expired"):
+        try:
+            loss[key] = max(0, int(loss.get(key, 0)))
+        except (TypeError, ValueError, OverflowError):
+            loss[key] = 0
+    loss["overflow"] += overflow
+    loss["expired"] += expired
+    loss["pending_overflow"] += overflow
+    loss["pending_expired"] += expired
+    if loss["pending_overflow"] or loss["pending_expired"]:
+        notice = _normalize_outbox_item(loss.get("notice"), now)
+        if notice is None:
+            notice = make_alert("Alert delivery loss summary", "", "warning")
+            notice.update({"created": now, "attempts": 0, "next_try": 0.0})
+        notice["body"] = (
+            "Unsent alerts were discarded by the bounded alert outbox. "
+            f"Since the last delivered loss summary: overflow={loss['pending_overflow']}, "
+            f"expired={loss['pending_expired']}. "
+            f"Cumulative losses: overflow={loss['overflow']}, expired={loss['expired']}."
+        )
+        loss["notice"] = notice
+    else:
+        loss.pop("notice", None)
+    return loss
+
+
 def enqueue_alert(state: dict[str, Any], title: str, body: str, severity: str = "warning") -> None:
-    """Queue an alert in the persistent outbox; removed only after confirmed delivery."""
+    """Queue an alert, accounting for losses when the bounded backlog overflows."""
     outbox = state.get("outbox")
     if not isinstance(outbox, list):
         outbox = []
         state["outbox"] = outbox
+    now = time.time()
     alert = make_alert(title, body, severity)
-    alert.update({"created": time.time(), "attempts": 0, "next_try": 0.0})
+    alert.update({"created": now, "attempts": 0, "next_try": 0.0})
     outbox.append(alert)
-    overflow = len(outbox) - OUTBOX_MAX_ITEMS
-    if overflow > 0:
+    overflow = max(0, len(outbox) - OUTBOX_MAX_ITEMS)
+    if overflow:
         LOGGER.warning("alert outbox full; dropping %d oldest alert(s)", overflow)
         del outbox[:overflow]
+    _outbox_loss_state(state, now, overflow=overflow)
 
 
 def _normalize_outbox_item(item: Any, now: float) -> dict[str, Any] | None:
@@ -1589,19 +1625,19 @@ def flush_outbox(
     now: float | None = None,
     save: Callable[[], None] | None = None,
 ) -> int:
-    """Attempt delivery of queued alerts in FIFO order with exponential backoff.
+    """Deliver the loss notice, then queued alerts with exponential backoff.
 
-    Stops at the first failed delivery so an unreachable backend is not hammered.
-    When `save` is provided, state is checkpointed after EVERY successful send
-    (the delivered alert is removed and persisted immediately), shrinking the
-    crash window that would otherwise duplicate alerts. Returns the count of
-    successfully delivered alerts.
+    The ordinary backlog is bounded by OUTBOX_MAX_ITEMS; one separate loss
+    notice survives overflow and expiry until delivered. A failed send stops
+    this flush. When `save` is provided, checkpoint after every successful send
+    and after any remaining loss/retry updates. Checkpoint errors propagate,
+    stopping further delivery with unsent alerts retained in memory. Returns
+    the successful-send count, including a delivered loss notice.
     """
     now = time.time() if now is None else float(now)
     outbox = state.get("outbox")
     if not isinstance(outbox, list):
-        state["outbox"] = []
-        return 0
+        outbox = []
     valid_items: list[dict[str, Any]] = []
     malformed = 0
     for item in outbox:
@@ -1613,34 +1649,45 @@ def flush_outbox(
     if malformed:
         LOGGER.warning("dropped %d malformed alert(s) from the outbox", malformed)
     fresh = [a for a in valid_items if now - a["created"] <= OUTBOX_MAX_AGE_SECONDS]
-    if len(fresh) != len(valid_items):
-        LOGGER.warning("dropped %d expired alert(s) from the outbox", len(valid_items) - len(fresh))
-    remaining = list(fresh)
+    expired = len(valid_items) - len(fresh)
+    if expired:
+        LOGGER.warning("dropped %d expired alert(s) from the outbox", expired)
+    overflow = max(0, len(fresh) - OUTBOX_MAX_ITEMS)
+    if overflow:
+        LOGGER.warning("alert outbox full; dropping %d oldest alert(s)", overflow)
+        del fresh[:overflow]
+    remaining = fresh
+    state["outbox"] = remaining
+    loss = _outbox_loss_state(state, now, overflow=overflow, expired=expired)
+    notice = loss.get("notice")
+    # The reserved notice never enters the capacity/expiry path, avoiding a
+    # recursive stream of notices about dropped notices during long outages.
+    pending = ([notice] if notice is not None else []) + remaining
     delivered = 0
-    blocked = False
-    index = 0
-    while index < len(remaining):
-        alert = remaining[index]
-        if blocked or alert["next_try"] > now:
-            index += 1
+    checkpoint_needed = bool(malformed or expired or overflow)
+    for alert in pending:
+        if alert["next_try"] > now:
             continue
         if deliver(alert):
             delivered += 1
-            del remaining[index]
-            state["outbox"] = remaining
+            if alert is notice:
+                loss["pending_overflow"] = 0
+                loss["pending_expired"] = 0
+                loss.pop("notice", None)
+            else:
+                remaining.remove(alert)
             if save is not None:
-                try:
-                    save()
-                except (OSError, AgentError) as exc:
-                    LOGGER.warning("could not checkpoint outbox after delivery: %s", exc)
+                save()
+            checkpoint_needed = False
             continue
         attempts = alert["attempts"] + 1
         alert["attempts"] = attempts
         backoff = min(OUTBOX_BACKOFF_BASE_SECONDS * (2 ** min(attempts - 1, 10)), OUTBOX_BACKOFF_MAX_SECONDS)
         alert["next_try"] = now + backoff
-        blocked = True
-        index += 1
-    state["outbox"] = remaining
+        checkpoint_needed = True
+        break
+    if save is not None and checkpoint_needed:
+        save()
     return delivered
 
 
@@ -2349,7 +2396,7 @@ FEATURE_REQUIRED_TOOLS: dict[str, tuple[str, ...]] = {
 
 
 def required_tools_for_config(cfg: dict[str, Any] | None, for_install: bool = False) -> list[str]:
-    """Return external binaries required by the enabled features (pure; testable)."""
+    """Return external binaries required by enabled features and usable fallbacks."""
     features = (cfg or {}).get("features", FEATURE_DEFAULTS)
     tools: set[str] = set()
     for feature, needed in FEATURE_REQUIRED_TOOLS.items():
@@ -2357,8 +2404,8 @@ def required_tools_for_config(cfg: dict[str, Any] | None, for_install: bool = Fa
             tools.update(needed)
     if for_install:
         tools.update({"systemctl", "useradd", "usermod", "id"})
-    if "ss" in tools and Path("/proc/net/tcp").exists():
-        tools.discard("ss")  # pure-Python /proc/net fallback is available
+    if "ss" in tools and _get_listening_ports_from_proc(0) is not None:
+        tools.discard("ss")  # require a readable fallback, not just an existing path
     return sorted(tools)
 
 
@@ -2377,7 +2424,7 @@ def ensure_dependencies(
     required_binaries = required_tools_for_config(cfg, for_install=for_install)
     missing = [binary for binary in required_binaries if not shutil.which(binary)]
 
-    backend = str((cfg or {}).get("alerts", {}).get("backend", ALERT_DEFAULTS["backend"]))
+    backend = str((cfg or {}).get("alerts", {}).get("backend", ALERT_DEFAULTS["backend"])).strip().lower()
     needs_ca = backend in {"telegram", "webhook"} and not _has_ca_certificates()
     if needs_ca:
         missing.append("ca-certificates")
@@ -2440,8 +2487,12 @@ def install_service_user() -> None:
     # unit and `sudo -u auto-monitoring Auto-Monitoring.py check` can read
     # kernel and sshd journal entries without root privileges. `adm` is NOT
     # granted: it would expose all of /var/log/*, far beyond what is needed.
-    if shutil.which("usermod") and _group_exists("systemd-journal"):
-        run_command(["usermod", "-a", "-G", "systemd-journal", NAME])
+    if _group_exists("systemd-journal"):
+        if not shutil.which("usermod"):
+            raise AgentError("usermod is required to grant systemd-journal membership")
+        result = run_command(["usermod", "-a", "-G", "systemd-journal", NAME])
+        if result.returncode != 0:
+            raise AgentError(f"unable to grant systemd-journal membership: {result.stderr.strip()}")
     # Repair older installs that added the service user to `adm`.
     if _group_exists("adm"):
         try:
@@ -2539,12 +2590,19 @@ def print_feature_menu(cfg: dict[str, Any] | None = None) -> None:
 
 
 def _safe_input(prompt: str) -> str:
-    """Read a line from stdin, returning an empty string on EOF (non-interactive shells)."""
+    """Read a response; EOF cancels installation instead of accepting defaults."""
     try:
         return input(prompt).strip()
-    except EOFError:
-        print()
-        return ""
+    except EOFError as exc:
+        raise AgentError("installation aborted: end of input") from exc
+
+
+def _safe_getpass(prompt: str) -> str:
+    """Cancel configuration cleanly when secret input reaches EOF."""
+    try:
+        return getpass.getpass(prompt).strip()
+    except EOFError as exc:
+        raise AgentError("installation aborted: end of input") from exc
 
 
 def _prompt_int_in_range(prompt_label: str, default: int, low: int, high: int) -> int:
@@ -2617,7 +2675,7 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
 
     if cfg["alerts"]["backend"] == "telegram":
         has_token = " [configured]" if cfg["alerts"].get("telegram_bot_token") else ""
-        token = getpass.getpass(f"Telegram bot token{has_token}: ").strip()
+        token = _safe_getpass(f"Telegram bot token{has_token}: ")
         if token:
             cfg["alerts"]["telegram_bot_token"] = token
         current_chat = cfg["alerts"].get("telegram_chat_id", "")
@@ -2632,7 +2690,7 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
         if url:
             cfg["alerts"]["webhook_url"] = url
         has_bearer = " [configured]" if cfg["alerts"].get("webhook_bearer_token") else ""
-        bearer = getpass.getpass(f"Webhook bearer token (optional){has_bearer}: ").strip()
+        bearer = _safe_getpass(f"Webhook bearer token (optional){has_bearer}: ")
         if bearer:
             cfg["alerts"]["webhook_bearer_token"] = bearer
 
@@ -2651,24 +2709,208 @@ def _check_python_version() -> None:
         raise AgentError(f"Python 3.8+ is required, found {sys.version.split()[0]}")
 
 
+def _installer_systemctl(*args: str) -> None:
+    result = run_command(["systemctl", *args], timeout=30)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise AgentError(f"systemctl {' '.join(args)} failed: {detail}")
+
+
+def _repair_installed_state_files() -> None:
+    """Repair existing state permissions through no-follow descriptors, without rewriting state."""
+    _refuse_symlinked_path(STATE_DIR)
+    uid, gid = _lookup_service_uid_gid(NAME)
+    directory_fd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for path in (STATE_PATH, LOCK_PATH):
+            try:
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+            except FileNotFoundError:
+                continue  # The daemon creates missing files using its current schema.
+            except OSError as exc:
+                raise AgentError(f"unable to safely open state file {path}: {exc}") from exc
+            try:
+                if not stat_module.S_ISREG(os.fstat(fd).st_mode):
+                    raise AgentError(f"expected a regular state file: {path}")
+                os.fchown(fd, uid, gid)
+                os.fchmod(fd, 0o640)
+            finally:
+                os.close(fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _install_files(cfg: dict[str, Any], force: bool) -> None:
+    """Stage an upgrade, retaining recovery files until service verification succeeds.
+
+    Package-manager transactions and account/group changes are deliberately not
+    reversed. Only installer-owned paths are removed; unrelated files survive.
+    """
+    service_file = Path("/etc/systemd/system") / SERVICE_NAME
+    target_entrypoint = INSTALL_ROOT / "monitor.py"
+    target_package = INSTALL_ROOT / "auto_monitoring"
+    directories = (INSTALL_ROOT, ETC_ROOT, STATE_DIR)
+    files = (target_entrypoint, service_file, CONFIG_PATH, STATE_PATH, LOCK_PATH)
+    for path in (*directories, *files, target_package):
+        _refuse_symlinked_path(path)
+    for path in files:
+        if path.exists() and not path.is_file():
+            raise AgentError(f"expected a regular installation file: {path}")
+    if target_package.exists() and not target_package.is_dir():
+        raise AgentError(f"expected a package directory: {target_package}")
+
+    enabled = run_command(["systemctl", "is-enabled", SERVICE_NAME], timeout=12)
+    previous_enabled = enabled.stdout.strip()
+    if previous_enabled not in {"enabled", "enabled-runtime", "disabled", "static", "indirect", "not-found"}:
+        if enabled.returncode == 4 and not previous_enabled:
+            previous_enabled = "not-found"
+        else:
+            raise AgentError(f"cannot safely determine service enable state: {previous_enabled or enabled.stderr.strip()}")
+    active = run_command(["systemctl", "is-active", SERVICE_NAME], timeout=12)
+    previous_active = active.stdout.strip()
+    if previous_active not in {"active", "inactive", "failed", "unknown"}:
+        if active.returncode == 4 and not previous_active:
+            previous_active = "unknown"
+        else:
+            raise AgentError(f"cannot safely determine service running state: {previous_active or active.stderr.strip()}")
+
+    directory_stats = {path: path.stat() if path.exists() else None for path in directories}
+    staging = Path(tempfile.mkdtemp(prefix=".auto-monitoring-install-", dir=str(INSTALL_ROOT.parent)))
+    snapshots: dict[Path, tuple[Path, Any] | None] = {}
+    package_moved = False
+    package_installed = False
+    files_changed = False
+    service_touched = False
+    retain_recovery = False
+    staged_unit: Path | None = None
+
+    def snapshot(path: Path) -> None:
+        if path.exists():
+            backup = staging / f"backup-{len(snapshots)}"
+            metadata = path.stat()
+            shutil.copy2(path, backup)
+            snapshots[path] = (backup, metadata)
+        else:
+            snapshots[path] = None
+
+    def restore(path: Path) -> None:
+        saved = snapshots[path]
+        if saved is None:
+            path.unlink(missing_ok=True)
+        else:
+            backup, metadata = saved
+            shutil.copy2(backup, path)
+            os.chown(path, metadata.st_uid, metadata.st_gid)
+
+    try:
+        # Source may be the currently installed package. Finish both copies
+        # before renaming it, and never copy a package over a running daemon.
+        shutil.copytree(PROJECT_ROOT / "auto_monitoring", staging / "package")
+        shutil.copy2(MONITOR_ENTRYPOINT.resolve(), staging / "monitor.py")
+        os.chmod(staging / "monitor.py", 0o755)
+        # Atomic replacement requires the unit's temporary file on /etc's
+        # filesystem; /opt and /etc may be separate mounts.
+        unit_fd, unit_name = tempfile.mkstemp(prefix=f".{SERVICE_NAME}.", suffix=".tmp", dir=str(service_file.parent))
+        staged_unit = Path(unit_name)
+        with os.fdopen(unit_fd, "w", encoding="utf8") as handle:
+            os.fchmod(handle.fileno(), 0o644)
+            handle.write(unit_file_text())
+            handle.flush()
+            os.fsync(handle.fileno())
+        for path in (target_entrypoint, service_file, CONFIG_PATH):
+            snapshot(path)
+
+        install_service_user()
+        if previous_active == "active" or previous_enabled != "not-found" or service_file.exists():
+            service_touched = True
+            _installer_systemctl("stop", SERVICE_NAME)
+        # Snapshot the last state written by the old, now stopped daemon.
+        for path in (STATE_PATH, LOCK_PATH):
+            snapshot(path)
+        files_changed = True
+        ensure_dirs()
+        _repair_installed_state_files()
+        write_config(cfg, CONFIG_PATH)
+        INSTALL_ROOT.mkdir(parents=True, exist_ok=True)
+        if target_package.exists():
+            target_package.rename(staging / "old-package")
+            package_moved = True
+        (staging / "package").rename(target_package)
+        package_installed = True
+        (staging / "monitor.py").replace(target_entrypoint)
+        staged_unit.replace(service_file)
+        service_touched = True
+        _installer_systemctl("daemon-reload")
+        _installer_systemctl("enable", SERVICE_NAME)
+
+        # Test before starting new code: a rejected backend must not migrate
+        # state or start a daemon that will immediately be rolled back.
+        if str(cfg["alerts"].get("backend", "stdout")).strip().lower() != "stdout":
+            delivered = AlertSender(cfg).deliver(
+                make_alert("Auto-Monitoring installation test", "Installer verified the configured backend.", "info")
+            )
+            if not delivered:
+                if not force:
+                    raise AgentError("post-installation test alert could not be delivered")
+                print("WARNING: test alert delivery failed; continuing because --force was supplied.", file=sys.stderr)
+        _installer_systemctl("restart", SERVICE_NAME)
+        check = run_command(["systemctl", "is-active", SERVICE_NAME], timeout=12)
+        if check.returncode != 0 or check.stdout.strip() != "active":
+            raise AgentError(f"service is not active after installation: {(check.stdout or check.stderr).strip()}")
+    except BaseException as original:
+        print("installation failed; restoring previous installation (package/account changes may remain)...", file=sys.stderr)
+        try:
+            if service_touched:
+                # Never restore old code while new code could still be running.
+                _installer_systemctl("stop", SERVICE_NAME)
+                if service_file.exists():
+                    _installer_systemctl("disable", SERVICE_NAME)
+            if files_changed:
+                if package_installed:
+                    shutil.rmtree(target_package)
+                if package_moved:
+                    (staging / "old-package").rename(target_package)
+                for path in snapshots:
+                    restore(path)
+                for path, metadata in reversed(list(directory_stats.items())):
+                    if metadata is None:
+                        if path.exists():
+                            try:
+                                path.rmdir()  # keep unrelated files, even in a new directory
+                            except OSError as exc:
+                                if exc.errno != errno.ENOTEMPTY:
+                                    raise
+                    else:
+                        os.chown(path, metadata.st_uid, metadata.st_gid)
+                        os.chmod(path, stat_module.S_IMODE(metadata.st_mode))
+            if service_touched:
+                _installer_systemctl("daemon-reload")
+                if previous_enabled in {"enabled", "enabled-runtime"}:
+                    flags = ("--runtime",) if previous_enabled == "enabled-runtime" else ()
+                    _installer_systemctl("enable", *flags, SERVICE_NAME)
+                if previous_active == "active":
+                    _installer_systemctl("start", SERVICE_NAME)
+        except BaseException as recovery_error:
+            retain_recovery = True
+            raise AgentError(
+                f"installation failed ({original}); rollback incomplete ({recovery_error}); recovery files retained at {staging}"
+            ) from original
+        raise
+    finally:
+        if staged_unit is not None:
+            staged_unit.unlink(missing_ok=True)
+        if not retain_recovery:
+            shutil.rmtree(staging)
+
+
 def install(non_interactive: bool = False, auto_install_deps: bool = False, force: bool = False) -> int:
-    """Install prerequisites, user account, configuration, and systemd service."""
+    """Validate consent/configuration before installing dependencies or changing files."""
     if os.geteuid() != 0:
         raise AgentError("install requires root privileges; run with sudo")
     _check_python_version()
     if not _systemd_running():
         raise AgentError("systemd is not running on this host (is PID 1 systemd?); installation aborted")
 
-    # Step 1: verify prerequisites. Packages are only installed with explicit
-    # consent (--auto-install-deps); otherwise print what is missing and abort.
-    ok, detail = ensure_dependencies(auto_install=auto_install_deps, for_install=True)
-    if not ok:
-        raise AgentError(
-            detail
-            + "\nRe-run with --auto-install-deps to install them automatically, or install them manually."
-        )
-
-    # Step 2: gather configuration (may be interactive) BEFORE mutating the system.
     print_feature_menu()
     if CONFIG_PATH.exists():
         existing_cfg = load_config(CONFIG_PATH)
@@ -2683,79 +2925,18 @@ def install(non_interactive: bool = False, auto_install_deps: bool = False, forc
     validate_config(cfg)
     configure_logging_from_config(cfg)
 
-    if non_interactive and str(cfg["alerts"].get("backend", "stdout")) == "stdout" and not force:
-        print(
-            "\nWARNING: the alert backend is 'stdout', so nobody is notified — alerts are only"
-            "\nvisible in the service journal. Configure Telegram/Webhook with `sudo"
-            f"\n{sys.executable} {PROJECT_ROOT / 'install.py'} install` (interactive), or pass --force to accept."
-        )
-        if not non_interactive or not _ask_continue():
+    if str(cfg["alerts"].get("backend", "stdout")).strip().lower() == "stdout" and not force:
+        print("WARNING: stdout alerts are visible only in the service journal; no remote notifications are sent.")
+        if non_interactive or not _ask_continue():
             raise AgentError("installation aborted: configure an alert backend (telegram/webhook) or pass --force")
 
-    # Step 3: mutate the system, rolling back what we created if anything fails.
-    install_service_user()
-    ensure_dirs()
-    write_config(cfg)
-    with state_lock():
-        state = load_state()
-        save_state(state)
-
-    INSTALL_ROOT.mkdir(parents=True, exist_ok=True)
-    target_entrypoint = INSTALL_ROOT / "monitor.py"
-    source_entrypoint = MONITOR_ENTRYPOINT.resolve()
-    if source_entrypoint != target_entrypoint.resolve():
-        shutil.copy2(source_entrypoint, target_entrypoint)
-    os.chmod(target_entrypoint, 0o755)
-    target_package = INSTALL_ROOT / "auto_monitoring"
-    if target_package.exists():
-        shutil.rmtree(target_package)
-    shutil.copytree(PROJECT_ROOT / "auto_monitoring", target_package)
-
-    service_file = Path("/etc/systemd/system") / SERVICE_NAME
-    service_file.write_text(unit_file_text(), encoding="utf8")
-    os.chmod(service_file, 0o644)
-    try:
-        result = run_command(["systemctl", "daemon-reload"], timeout=30)
-        if result.returncode != 0:
-            raise AgentError(f"daemon-reload failed: {result.stderr.strip()}")
-
-        enable = run_command(["systemctl", "enable", SERVICE_NAME], timeout=30)
-        if enable.returncode != 0:
-            raise AgentError(f"systemctl enable failed: {enable.stderr.strip()}")
-
-        # Use `restart` so upgrading an already-running installation reloads the new code.
-        restart = run_command(["systemctl", "restart", SERVICE_NAME], timeout=30)
-        if restart.returncode != 0:
-            raise AgentError(f"systemctl restart failed: {restart.stderr.strip()}")
-
-        sys_check = run_command(["systemctl", "is-active", SERVICE_NAME], timeout=12)
-        if sys_check.stdout.strip() != "active":
-            detail = sys_check.stdout.strip() or sys_check.stderr.strip() or "unknown state"
-            raise AgentError(f"service is not active after installation: {detail}")
-    except BaseException:
-        print("installation failed; rolling back service changes...", file=sys.stderr)
-        run_command(["systemctl", "disable", "--now", SERVICE_NAME], timeout=30)
-        try:
-            service_file.unlink(missing_ok=True)
-            run_command(["systemctl", "daemon-reload"], timeout=30)
-        except OSError:
-            pass
-        raise
-
-    # Step 4: prove the alert path works; a silent monitor is worse than no monitor.
-    if str(cfg["alerts"].get("backend", "stdout")) != "stdout":
-        sender = AlertSender(cfg)
-        if not sender.deliver(
-            make_alert("Auto-Monitoring installation test", "Installer verified the configured backend.", "info")
-        ):
-            print(
-                "ERROR: the post-installation test alert could not be delivered; the service is running but "
-                "notifications are NOT working. Check your credentials, or rerun the installer.",
-                file=sys.stderr,
-            )
-            if not force:
-                return 1
-
+    ok, detail = ensure_dependencies(cfg, auto_install=auto_install_deps, for_install=True)
+    if not ok:
+        raise AgentError(
+            detail
+            + "\nRe-run with --auto-install-deps to install them automatically, or install them manually."
+        )
+    _install_files(cfg, force)
     print(f"Configuration installed at {CONFIG_PATH}")
     print(f"Service installed as {SERVICE_NAME}")
     return 0
@@ -3058,6 +3239,7 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
         ssh_enabled = features.get("ssh_failures", True)
         oom_enabled = features.get("oom", True)
         if ssh_enabled or oom_enabled:
+            fetched = None
             with probe_context("journal"):
                 fetched = read_journal(state.get("journal_cursor"))
             if fetched is None:
@@ -3114,6 +3296,7 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
         # Systemd failed service units, debounced via the incident tracker so a
         # flapping unit does not spam alert/resolved pairs.
         if features.get("systemd_services", True):
+            current = None
             with probe_context("systemd"):
                 current = systemd_failed_units()
             if current is None:
@@ -3129,6 +3312,7 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
         # granted a post-boot grace period so a normal boot never emits a
         # "not synchronized" + "restored" pair while timesyncd converges.
         if features.get("time_sync", True):
+            ntp_synchronized = None
             with probe_context("time_sync"):
                 ntp_synchronized = timedatectl_ntp_state()
             if ntp_synchronized is None:
@@ -3146,6 +3330,7 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
 
         # Listening TCP/UDP ports check.
         if features.get("listening_ports", True):
+            current_ports = None
             with probe_context("ports"):
                 udp_min = int(monitoring.get("udp_ephemeral_port_min", 0))
                 current_ports = get_listening_ports(configured_ephemeral_min=udp_min)
@@ -3180,11 +3365,17 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
         # future cycle.
         state["last_cycle_time"] = now
         state["resource_incidents"] = tracker.dump()
-        flush_outbox(state, sender.deliver, now=now, save=lambda: save_state(state))
         try:
-            save_state(state)
+            flush_outbox(state, sender.deliver, now=now, save=lambda: save_state(state))
         except (OSError, AgentError) as exc:
-            LOGGER.error("could not save state: %s", exc)
+            LOGGER.error("could not checkpoint alert outbox: %s", exc)
+            result = False
+        finally:
+            try:
+                save_state(state)
+            except (OSError, AgentError) as exc:
+                LOGGER.error("could not save state: %s", exc)
+                result = False
     return result
 
 
@@ -3216,15 +3407,19 @@ class Shutdown:
 def run_forever(cfg: dict[str, Any]) -> int:
     """Main daemon loop: reload config each cycle, execute checks, and sleep interruptibly.
 
-    When systemd supervises the unit with WatchdogSec, every cycle pings
-    WATCHDOG=1 via sd_notify; a hung cycle (e.g. statvfs stuck in the kernel
-    despite the thread timeout) stops the pings and systemd restarts the unit.
+    Watchdog pings report liveness, while STATUS reports cycle health. Three
+    consecutive unsuccessful cycles exit nonzero so systemd can restart the
+    agent; a successful cycle resets that counter. A hung cycle stops pings
+    and is still handled by WatchdogSec.
     """
     shutdown = Shutdown()
     shutdown.install_handlers()
     configure_logging_from_config(cfg)
     LOGGER.info("monitoring started (v%s)", AGENT_VERSION)
-    sd_notify("READY=1")
+    sd_notify("STATUS=Starting monitoring; first cycle pending")
+    consecutive_failures = 0
+    failure_limit = 3
+    ready = False
     while not shutdown.stop.is_set():
         started = time.monotonic()
         if CONFIG_PATH.exists():
@@ -3234,10 +3429,33 @@ def run_forever(cfg: dict[str, Any]) -> int:
             except (OSError, ValueError, configparser.Error) as exc:
                 LOGGER.error("invalid configuration, keeping previous settings: %s", exc)
         try:
-            run_agent_once(cfg)
-        except Exception as exc:  # Runtime guard: one failed cycle must not kill the daemon
+            healthy = run_agent_once(cfg)
+        except Exception as exc:
             LOGGER.exception("monitoring cycle failed: %s", exc)
-        sd_notify("WATCHDOG=1")
+            healthy = False
+        if healthy:
+            consecutive_failures = 0
+            status = "STATUS=Monitoring healthy\nWATCHDOG=1"
+            if not ready:
+                status = "READY=1\n" + status
+                ready = True
+            sd_notify(status)
+        else:
+            consecutive_failures += 1
+            LOGGER.warning(
+                "monitoring degraded: %d/%d consecutive failed cycles",
+                consecutive_failures,
+                failure_limit,
+            )
+            if consecutive_failures >= failure_limit:
+                status = f"Monitoring failed after {consecutive_failures} consecutive cycles; exiting for restart"
+                LOGGER.error(status)
+                sd_notify("STATUS=" + status)
+                return 1
+            sd_notify(
+                f"STATUS=Monitoring degraded ({consecutive_failures}/{failure_limit} consecutive failed cycles)"
+                "\nWATCHDOG=1"
+            )
         interval = int(cfg["monitoring"]["check_interval_seconds"])
         elapsed = time.monotonic() - started
         if not shutdown.stop.is_set():
