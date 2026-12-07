@@ -505,6 +505,18 @@ def dict_from_parser(parser: configparser.ConfigParser) -> dict[str, Any]:
     return cfg
 
 
+def _validate_webhook_url(url: str, bearer: str = "") -> None:
+    """Validate a webhook destination and its transport requirements."""
+    if not url:
+        raise ValueError("Webhook backend requires webhook_url")
+    parsed_url = urllib.parse.urlparse(url)
+    if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
+        raise ValueError("webhook_url must be a valid http:// or https:// URL")
+    if bearer and parsed_url.scheme != "https":
+        # The Bearer credential must never travel over plaintext http://.
+        raise ValueError("webhook_bearer_token requires an https:// webhook_url")
+
+
 def validate_config(cfg: dict[str, Any]) -> None:
     """Validate all sections, keys, ranges, and backend-specific settings in `cfg`."""
     if not isinstance(cfg, dict):
@@ -569,15 +581,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
             raise ValueError("Telegram backend requires bot token and chat ID")
     elif backend == "webhook":
         webhook_url = str(cfg["alerts"].get("webhook_url", "")).strip()
-        if not webhook_url:
-            raise ValueError("Webhook backend requires webhook_url")
-        parsed_url = urllib.parse.urlparse(webhook_url)
-        if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
-            raise ValueError("webhook_url must be a valid http:// or https:// URL")
         bearer = str(cfg["alerts"].get("webhook_bearer_token", "")).strip()
-        if bearer and parsed_url.scheme != "https":
-            # The Bearer credential must never travel over plaintext http://.
-            raise ValueError("webhook_bearer_token requires an https:// webhook_url")
+        _validate_webhook_url(webhook_url, bearer)
 
     # Validate logging section.
     for key in cfg["logging"]:
@@ -2605,35 +2610,70 @@ def _safe_getpass(prompt: str) -> str:
         raise AgentError("installation aborted: end of input") from exc
 
 
-def _prompt_int_in_range(prompt_label: str, default: int, low: int, high: int) -> int:
-    """Prompt the user for an integer within `[low, high]`, re-prompting on invalid input."""
+def _prompt_bool(prompt_label: str, default: bool) -> bool:
+    """Prompt for a boolean, preserving the default only on empty input."""
+    while True:
+        raw = _safe_input(f"{prompt_label} [{str(default).lower()}] ")
+        if not raw:
+            return default
+        try:
+            return _parse_bool("input", prompt_label, raw)
+        except ValueError:
+            print("  Please answer yes/no (or 1/0, on/off).")
+
+
+def _prompt_text(
+    prompt_label: str,
+    default: str,
+    *,
+    secret: bool = False,
+    required: bool = False,
+    allow_clear: bool = False,
+    validator: Callable[[str], None] | None = None,
+) -> str:
+    """Read text without exposing saved secrets; retry missing or invalid values."""
+    current = " [configured]" if secret and default else f" [{default}]" if default else ""
+    hint = " (optional; '-' to clear)" if allow_clear else ""
+    while True:
+        prompt = f"{prompt_label}{hint}{current}: "
+        raw = _safe_getpass(prompt) if secret else _safe_input(prompt)
+        value = "" if allow_clear and raw == "-" else raw or default
+        if required and not value:
+            print(f"  {prompt_label} is required.")
+            continue
+        try:
+            if validator is not None:
+                validator(value)
+        except ValueError as exc:
+            print(f"  {exc}")
+            continue
+        return value
+
+
+def _prompt_int_in_range(prompt_label: str, default: int, low: int, high: int | None) -> int:
+    """Prompt for an integer within bounds; None leaves the upper bound open."""
     while True:
         raw = _safe_input(f"{prompt_label} [{default}] ")
         if not raw:
             return default
         try:
             value = int(raw)
-            if low <= value <= high:
+            if value >= low and (high is None or value <= high):
                 return value
         except ValueError:
             pass
-        print(f"  Please enter an integer between {low} and {high}.")
+        bounds = f"between {low} and {high}" if high is not None else f"at least {low}"
+        print(f"  Please enter an integer {bounds}.")
 
 
 def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[str, Any]:
     """Interactively prompt for configuration values, preserving existing defaults."""
     cfg = merge_config(default_config(), existing)
+    print("\nPress Enter to keep the displayed/default value or a configured secret.")
+    print("For optional text values, enter '-' to clear the saved value.\n")
 
     for feature_name, enabled in list(cfg["features"].items()):
-        while True:
-            raw = _safe_input(f"Enable {feature_name}? [{str(enabled).lower()}] ").lower()
-            if not raw:
-                break
-            try:
-                cfg["features"][feature_name] = _parse_bool("features", feature_name, raw)
-                break
-            except ValueError as exc:
-                print(f"  {exc} — please answer yes/no (or 1/0, on/off).")
+        cfg["features"][feature_name] = _prompt_bool(f"Enable {feature_name}?", enabled)
 
     for item in ("cpu", "ram", "swap", "disk", "inode"):
         cfg["thresholds"][item] = _prompt_int_in_range(
@@ -2645,6 +2685,9 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
             "Load average per-core threshold %", int(cfg["thresholds"]["load_percent"]), 1, 1000
         )
 
+    cfg["thresholds"]["swap_rate_pages_per_s"] = _prompt_int_in_range(
+        "Swap activity threshold pages/s", int(cfg["thresholds"]["swap_rate_pages_per_s"]), 1, None
+    )
     cfg["thresholds"]["traffic_gb_daily"] = _prompt_int_in_range(
         "Traffic daily limit in GB", int(cfg["thresholds"]["traffic_gb_daily"]), 1, 1_000_000
     )
@@ -2655,14 +2698,28 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
         ("recovery_minutes", "Recovery minutes"),
         ("aggregation_window_hours", "Aggregation window hours"),
         ("udp_ephemeral_port_min", "UDP ephemeral port cutoff (0=auto, 65536=track all UDP)"),
+        ("network_error_min", "Minimum network errors per aggregation window"),
     ):
         low, high = MONITORING_RANGES[key]
         cfg["monitoring"][key] = _prompt_int_in_range(label, int(cfg["monitoring"][key]), low, high)
 
-    current_ignore = cfg["monitoring"]["ignore_interfaces"]
-    raw_ignore = _safe_input(f"Ignore interfaces (comma-separated globs) [{current_ignore}] ")
-    if raw_ignore:
-        cfg["monitoring"]["ignore_interfaces"] = raw_ignore
+    cfg["monitoring"]["traffic_physical_only"] = _prompt_bool(
+        "Count traffic on physical interfaces only?", cfg["monitoring"]["traffic_physical_only"]
+    )
+    for key, label in (
+        ("ignore_interfaces", "Ignore interfaces (comma-separated globs)"),
+        ("port_ignore_patterns", "Ignore listening ports (comma-separated globs)"),
+    ):
+        cfg["monitoring"][key] = _prompt_text(label, cfg["monitoring"][key], allow_clear=True)
+
+    current_level = cfg["logging"]["level"]
+    while True:
+        raw_level = _safe_input(f"Log level [DEBUG|INFO|WARNING|ERROR|CRITICAL] [{current_level}] ").upper()
+        chosen_level = raw_level or current_level
+        if chosen_level in VALID_LOG_LEVELS:
+            cfg["logging"]["level"] = chosen_level
+            break
+        print(f"  Please choose one of: {', '.join(sorted(VALID_LOG_LEVELS))}.")
 
     current_backend = cfg["alerts"]["backend"]
     while True:
@@ -2674,25 +2731,25 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
         print("  Please choose one of: stdout, telegram, webhook.")
 
     if cfg["alerts"]["backend"] == "telegram":
-        has_token = " [configured]" if cfg["alerts"].get("telegram_bot_token") else ""
-        token = _safe_getpass(f"Telegram bot token{has_token}: ")
-        if token:
-            cfg["alerts"]["telegram_bot_token"] = token
-        current_chat = cfg["alerts"].get("telegram_chat_id", "")
-        chat_prompt = f" [{current_chat}]" if current_chat else ""
-        chat_id = _safe_input(f"Telegram chat ID{chat_prompt}: ")
-        if chat_id:
-            cfg["alerts"]["telegram_chat_id"] = chat_id
+        cfg["alerts"]["telegram_bot_token"] = _prompt_text(
+            "Telegram bot token", cfg["alerts"]["telegram_bot_token"], secret=True, required=True
+        )
+        cfg["alerts"]["telegram_chat_id"] = _prompt_text(
+            "Telegram chat ID", cfg["alerts"]["telegram_chat_id"], required=True
+        )
     elif cfg["alerts"]["backend"] == "webhook":
-        current_url = cfg["alerts"].get("webhook_url", "")
-        url_prompt = f" [{current_url}]" if current_url else ""
-        url = _safe_input(f"Webhook URL{url_prompt}: ")
-        if url:
-            cfg["alerts"]["webhook_url"] = url
-        has_bearer = " [configured]" if cfg["alerts"].get("webhook_bearer_token") else ""
-        bearer = _safe_getpass(f"Webhook bearer token (optional){has_bearer}: ")
-        if bearer:
-            cfg["alerts"]["webhook_bearer_token"] = bearer
+        while True:
+            cfg["alerts"]["webhook_url"] = _prompt_text(
+                "Webhook URL", cfg["alerts"]["webhook_url"], required=True, validator=_validate_webhook_url
+            )
+            cfg["alerts"]["webhook_bearer_token"] = _prompt_text(
+                "Webhook bearer token", cfg["alerts"]["webhook_bearer_token"], secret=True, allow_clear=True
+            )
+            try:
+                _validate_webhook_url(cfg["alerts"]["webhook_url"], cfg["alerts"]["webhook_bearer_token"])
+                break
+            except ValueError as exc:
+                print(f"  {exc}; update the URL to HTTPS or enter '-' to clear the bearer token.")
 
     validate_config(cfg)
     return cfg
@@ -2918,8 +2975,8 @@ def install(non_interactive: bool = False, auto_install_deps: bool = False, forc
         if non_interactive:
             cfg = existing_cfg
         else:
-            answer = _safe_input("Edit existing configuration? [y/N]: ").lower()
-            cfg = prompt_for_install_config(existing_cfg) if answer in {"y", "yes"} else existing_cfg
+            edit = _prompt_bool("Change saved configuration? (Enter keeps existing settings)", False)
+            cfg = prompt_for_install_config(existing_cfg) if edit else existing_cfg
     else:
         cfg = default_config() if non_interactive else prompt_for_install_config()
     validate_config(cfg)

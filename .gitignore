@@ -5,3 +5,5 @@ state.json.corrupt
 config.ini
 *.tmp
 .pytest_cache/
+.mimosa/
+.zcode/
