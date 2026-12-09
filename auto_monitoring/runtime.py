@@ -15,7 +15,8 @@ on Linux host health. It provides:
     exclusive flock synchronization, and a persistent alert outbox with
     exponential backoff retry.
   - Automated prerequisite verification for major Linux distributions running
-    systemd (Debian/Ubuntu, RHEL/CentOS/Alma/Rocky/Fedora, and openSUSE), with
+    systemd (Debian/Ubuntu, Fedora, RHEL/CentOS Stream, Rocky/Alma, and
+    openSUSE), with explicit distro-aware package-manager selection and
     optional consent-gated package installation. Arch/pacman is detected but
     never auto-installed (partial-upgrade risk); Alpine is unsupported because
     it does not ship systemd.
@@ -41,6 +42,7 @@ import math
 import os
 import pwd
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -2262,51 +2264,153 @@ PACKAGE_MAP: dict[str, dict[str, str]] = {
     "yum": {**_RPM_TOOLS, **_SHARED_SYSTEMD_TOOLS},
     "zypper": {"ss": "iproute2", "useradd": "shadow", "usermod": "shadow", **_SHARED_SYSTEMD_TOOLS},
 }
+_ARCH_TOOLS = {"ss": "iproute2", "useradd": "shadow", "usermod": "shadow", **_SHARED_SYSTEMD_TOOLS}
 # Managers we can detect but must never drive automatically.
 UNSAFE_PACKAGE_MANAGERS = ("pacman", "apk")
 
+# Read os-release directly instead of sourcing it through a shell. This keeps
+# distro selection deterministic when several package managers are installed.
+OS_RELEASE_PATHS = (Path("/etc/os-release"), Path("/usr/lib/os-release"))
+_DISTRO_FAMILY_BY_ID = {
+    "debian": "debian",
+    "ubuntu": "debian",
+    "linuxmint": "debian",
+    "fedora": "fedora",
+    "rhel": "rhel",
+    "rocky": "rhel",
+    "almalinux": "rhel",
+    "centos": "rhel",
+    "ol": "rhel",
+    "opensuse": "opensuse",
+    "opensuse-leap": "opensuse",
+    "opensuse-tumbleweed": "opensuse",
+    "sles": "opensuse",
+    "arch": "arch",
+    "alpine": "alpine",
+}
+_PACKAGE_MANAGER_CANDIDATES = {
+    "debian": ("apt-get",),
+    "fedora": ("dnf",),
+    "rhel": ("dnf", "yum"),
+    "opensuse": ("zypper",),
+    "arch": ("pacman",),
+}
 
-def _has_ca_certificates() -> bool:
-    """Return True if a usable TLS CA certificate bundle is installed on the host."""
-    verify_paths = ssl.get_default_verify_paths()
-    for candidate in (
-        verify_paths.cafile,
-        verify_paths.capath,
-        "/etc/ssl/certs/ca-certificates.crt",
-        "/etc/pki/tls/certs/ca-bundle.crt",
-        "/etc/ssl/ca-bundle.pem",
-        "/etc/ssl/certs",
-    ):
-        if candidate and Path(candidate).exists():
-            return True
-    return False
+
+class DistributionInfo(NamedTuple):
+    """Normalized distribution information used by installer policy."""
+
+    distro_id: str
+    id_like: tuple[str, ...]
+    family: str
+    version_id: str
+    pretty_name: str
 
 
-def _detect_package_manager() -> str | None:
-    """Return the host's package manager binary name (supported or unsafe-listed)."""
-    for manager in PACKAGE_MAP:
+def read_os_release(paths: Sequence[Path] | None = None) -> dict[str, str]:
+    """Read os-release fields without evaluating shell syntax."""
+    candidates = tuple(paths) if paths is not None else OS_RELEASE_PATHS
+    for path in candidates:
+        try:
+            lines = path.read_text(encoding="utf8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        values: dict[str, str] = {}
+        for line in lines:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, raw_value = line.split("=", 1)
+            key = key.strip()
+            if not re.fullmatch(r"[A-Z0-9_]+", key):
+                continue
+            try:
+                parsed = shlex.split(raw_value.strip(), comments=False, posix=True)
+            except ValueError:
+                continue
+            values[key] = " ".join(parsed) if parsed else ""
+        if values:
+            return values
+    return {}
+
+
+def _distribution_family(distro_id: str, id_like: Sequence[str]) -> str:
+    """Resolve an explicit ID first, then use ID_LIKE as a compatibility fallback."""
+    family = _DISTRO_FAMILY_BY_ID.get(distro_id)
+    if family:
+        return family
+    for parent in id_like:
+        family = _DISTRO_FAMILY_BY_ID.get(parent)
+        if family:
+            return family
+    return "unknown"
+
+
+def detect_distribution() -> DistributionInfo:
+    """Return normalized host distribution information for installer decisions."""
+    release = read_os_release()
+    distro_id = release.get("ID", "").strip().lower()
+    id_like = tuple(part.lower() for part in release.get("ID_LIKE", "").replace(",", " ").split())
+    return DistributionInfo(
+        distro_id=distro_id,
+        id_like=id_like,
+        family=_distribution_family(distro_id, id_like),
+        version_id=release.get("VERSION_ID", "").strip(),
+        pretty_name=release.get("PRETTY_NAME", "").strip() or distro_id or "unknown Linux",
+    )
+
+
+def _detect_package_manager(info: DistributionInfo | None = None) -> str | None:
+    """Return only a package manager allowed for the detected distro family."""
+    info = info or detect_distribution()
+    for manager in _PACKAGE_MANAGER_CANDIDATES.get(info.family, ()):
         if shutil.which(manager):
             return manager
-    for manager in UNSAFE_PACKAGE_MANAGERS:
-        if shutil.which(manager):
-            return manager
+    # Keep Alpine's old diagnostic path without allowing it to cross-select a
+    # package manager on an unrelated or unknown distribution.
+    if info.distro_id == "alpine" and shutil.which("apk"):
+        return "apk"
     return None
 
 
+def _manual_package_message(info: DistributionInfo, missing_items: Sequence[str]) -> str:
+    """Return package names and instructions for the detected distribution."""
+    if info.family == "arch":
+        packages = sorted({_ARCH_TOOLS.get(item, item) for item in missing_items})
+        command = shlex.join(["sudo", "pacman", "-Syu", "--needed", *packages])
+        return (
+            "Arch Linux dependencies must be installed manually; review and run: "
+            + command
+            + " (includes a full system upgrade to avoid partial upgrades)."
+        )
+    if info.distro_id == "alpine":
+        return "Alpine Linux is unsupported because this installer requires systemd."
+    candidates = _PACKAGE_MANAGER_CANDIDATES.get(info.family, ())
+    if not candidates:
+        return (
+            f"unknown distribution ({info.pretty_name}); automatic dependency installation is disabled. "
+            "Install distribution-specific packages providing: " + ", ".join(missing_items)
+        )
+    manager = _detect_package_manager(info)
+    lookup = PACKAGE_MAP[candidates[0]]
+    packages = sorted({lookup.get(item, item) for item in missing_items})
+    message = "Install these packages manually: " + ", ".join(packages) + "."
+    if manager:
+        return message + " Or re-run with --auto-install-deps to allow installation via " + manager + "."
+    return message + " No compatible package manager found; expected: " + ", ".join(candidates) + "."
+
+
 def install_missing_packages(missing_items: Sequence[str]) -> tuple[bool, str]:
-    """Attempt to install missing system prerequisites using the host's package manager."""
+    """Attempt to install missing prerequisites using the host's package policy."""
     if os.geteuid() != 0:
         return False, "root privileges required to auto-install missing packages: " + ", ".join(missing_items)
 
-    manager = _detect_package_manager()
-    if manager in UNSAFE_PACKAGE_MANAGERS:
-        return False, (
-            f"{manager} is not supported for automatic installation "
-            "(pacman -Sy causes partial upgrades; Alpine lacks systemd). "
-            "Install these packages manually: " + ", ".join(missing_items)
-        )
+    info = detect_distribution()
+    manager = _detect_package_manager(info)
+    if info.family == "arch" or manager in UNSAFE_PACKAGE_MANAGERS:
+        return False, _manual_package_message(info, missing_items)
     if not manager:
-        return False, "no supported package manager found to install: " + ", ".join(missing_items)
+        return False, _manual_package_message(info, missing_items)
 
     pkg_lookup = PACKAGE_MAP.get(manager, {})
     packages = sorted({pkg_lookup.get(item, item) for item in missing_items})
@@ -2335,6 +2439,22 @@ def install_missing_packages(missing_items: Sequence[str]) -> tuple[bool, str]:
         detail = (res.stderr or res.stdout).strip()
         return False, f"package installation via {manager} failed: {detail}"
     return True, f"installed packages via {manager}: {', '.join(packages)}"
+
+
+def _has_ca_certificates() -> bool:
+    """Return True if a usable TLS CA certificate bundle is installed on the host."""
+    verify_paths = ssl.get_default_verify_paths()
+    for candidate in (
+        verify_paths.cafile,
+        verify_paths.capath,
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/etc/ssl/certs",
+    ):
+        if candidate and Path(candidate).exists():
+            return True
+    return False
 
 
 # Tools each feature needs when enabled. Features not listed here rely only on
@@ -2377,8 +2497,12 @@ def ensure_dependencies(
     required_binaries = required_tools_for_config(cfg, for_install=for_install)
     missing = [binary for binary in required_binaries if not shutil.which(binary)]
 
-    backend = str((cfg or {}).get("alerts", {}).get("backend", ALERT_DEFAULTS["backend"]))
-    needs_ca = backend in {"telegram", "webhook"} and not _has_ca_certificates()
+    alerts = (cfg or {}).get("alerts", {})
+    backend = str(alerts.get("backend", ALERT_DEFAULTS["backend"]))
+    uses_https = backend == "telegram" or (
+        backend == "webhook" and urllib.parse.urlparse(str(alerts.get("webhook_url", ""))).scheme.lower() == "https"
+    )
+    needs_ca = uses_https and not _has_ca_certificates()
     if needs_ca:
         missing.append("ca-certificates")
 
@@ -2397,7 +2521,10 @@ def ensure_dependencies(
             return True, install_msg
         return False, "missing required tools: " + ", ".join(still_missing)
 
-    return False, "missing required tools: " + ", ".join(missing)
+    return False, (
+        "missing required tools: " + ", ".join(missing) + ". "
+        + _manual_package_message(detect_distribution(), missing)
+    )
 
 
 def _group_exists(group_name: str) -> bool:
@@ -2659,16 +2786,9 @@ def install(non_interactive: bool = False, auto_install_deps: bool = False, forc
     if not _systemd_running():
         raise AgentError("systemd is not running on this host (is PID 1 systemd?); installation aborted")
 
-    # Step 1: verify prerequisites. Packages are only installed with explicit
-    # consent (--auto-install-deps); otherwise print what is missing and abort.
-    ok, detail = ensure_dependencies(auto_install=auto_install_deps, for_install=True)
-    if not ok:
-        raise AgentError(
-            detail
-            + "\nRe-run with --auto-install-deps to install them automatically, or install them manually."
-        )
-
-    # Step 2: gather configuration (may be interactive) BEFORE mutating the system.
+    # Step 1: gather configuration (may be interactive) BEFORE mutating the system.
+    # Dependency requirements depend on enabled features and alert backend, so
+    # resolve the final config before checking or installing packages.
     print_feature_menu()
     if CONFIG_PATH.exists():
         existing_cfg = load_config(CONFIG_PATH)
@@ -2691,6 +2811,13 @@ def install(non_interactive: bool = False, auto_install_deps: bool = False, forc
         )
         if not non_interactive or not _ask_continue():
             raise AgentError("installation aborted: configure an alert backend (telegram/webhook) or pass --force")
+
+    # Step 2: verify prerequisites for the selected configuration. Packages are
+    # only installed with explicit consent (--auto-install-deps); otherwise
+    # missing items are reported and installation stops.
+    ok, detail = ensure_dependencies(cfg, auto_install=auto_install_deps, for_install=True)
+    if not ok:
+        raise AgentError(detail)
 
     # Step 3: mutate the system, rolling back what we created if anything fails.
     install_service_user()
@@ -3783,7 +3910,7 @@ def main() -> int:
         "--auto-install-deps",
         dest="auto_install_deps",
         action="store_true",
-        help="install: install missing system packages via the package manager (explicit consent).",
+        help="install: explicitly install missing packages via the detected distro manager; Arch remains manual-only.",
     )
     parser.add_argument(
         "--force",

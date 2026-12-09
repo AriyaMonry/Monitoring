@@ -11,7 +11,24 @@
 
 Designed for DevOps engineers who hate alert fatigue. Auto-Monitoring tracks critical host metrics and operational events, utilizing smart persistence and cooldown logic to ensure you only get notified when something is actually broken. It monitors itself too: a blind probe or a hung daemon is alerted or restarted, never silent.
 
-> **Supported platforms:** any Linux distribution running systemd as PID 1 (Debian/Ubuntu, RHEL/CentOS/Alma/Rocky/Fedora, openSUSE). Alpine Linux is not supported (no systemd). On Arch, dependencies must be installed manually — the agent never runs `pacman -Sy` to avoid partial upgrades.
+> **Supported platforms:** the installer targets Linux distributions running systemd as PID 1. The supported matrix is:
+>
+> | Distribution family | Package manager | Automatic dependency install | Notes |
+> | :--- | :--- | :--- | :--- |
+> | Debian, Ubuntu | `apt-get` | Yes, with `--auto-install-deps` | Uses the same shared monitoring configuration. |
+> | Fedora | `dnf` | Yes, with `--auto-install-deps` | Requires Python 3.8+ and systemd. |
+> | Rocky Linux, AlmaLinux | `dnf`, then `yum` | Yes, with `--auto-install-deps` | Uses the shared RHEL-family package mapping. |
+> | RHEL, CentOS Stream | `dnf`, then `yum` | Yes, with `--auto-install-deps` | Legacy CentOS Linux is outside the target matrix. |
+> | openSUSE Leap, Tumbleweed | `zypper` | Yes, with `--auto-install-deps` | Requires systemd as PID 1. |
+> | Arch Linux | `pacman` | No | Install dependencies manually; the installer never runs `pacman -Sy` because it can cause partial upgrades. |
+>
+> The monitoring configuration is distribution-independent. All targets require Python 3.8+ and systemd as PID 1. The installer reads `/etc/os-release` (falling back to `/usr/lib/os-release`) and selects only the package manager allowed for that distribution family, even when other package-manager binaries are present. A recognized `ID` takes precedence over `ID_LIKE`; derivatives can inherit a known family through `ID_LIKE`. Alpine Linux is not supported because it does not use systemd by default. Unknown distributions are not automatically assigned a package manager, but can still satisfy prerequisites manually.
+
+The matrix describes installer policies, not certification of every distribution
+release. Python 3.8+ must be available before the installer starts. Older systemd
+versions may ignore newer sandbox directives with a warning. Leap and Tumbleweed,
+and RPM systems with SELinux enabled, should each be validated on a real system;
+the automated installer tests simulate distribution metadata and package commands.
 
 ---
 
@@ -23,7 +40,28 @@ Run the interactive installer. It takes less than 60 seconds.
 sudo python3 install.py install
 ```
 
-*The installer checks prerequisites, configures thresholds, creates the `systemd` service with a hardened sandbox, and applies least-privilege permissions.*
+*The installer checks prerequisites for the selected configuration, creates the `systemd` service with a hardened sandbox, and applies least-privilege permissions.*
+
+To allow dependency installation on Debian/Ubuntu, Fedora, Rocky/AlmaLinux,
+RHEL/CentOS Stream, or openSUSE, explicitly opt in:
+
+```bash
+sudo python3 install.py install --auto-install-deps
+```
+
+On Arch Linux, first review and run the manual command below. It includes a full
+system upgrade to avoid partial upgrades; the installer never runs it for you.
+It covers the default monitoring features and HTTPS alert backends:
+
+```bash
+sudo pacman -Syu --needed python systemd iproute2 shadow coreutils ca-certificates
+sudo python3 install.py install
+```
+
+If dependencies are missing, the installer reports the missing tools and the
+package names for the detected family. `--non-interactive` only suppresses
+configuration prompts and does not permit package installation. The same
+`config.ini` format works across all six target groups.
 
 **All CLI commands:**
 
@@ -44,7 +82,7 @@ does not contain the monitoring or installation implementation anymore.
 | Flag | Purpose |
 | :--- | :--- |
 | `-y`, `--non-interactive` | Install with existing or default settings, no prompts |
-| `--auto-install-deps` | Explicitly consent to installing missing packages (apt/dnf/zypper only) |
+| `--auto-install-deps` | Explicitly consent to installing missing packages (`apt-get`, `dnf`, `yum`, or `zypper`; Arch dependencies remain manual) |
 | `--force` | Continue even if the test alert fails or the backend is `stdout` |
 | `--version` | Show agent version and state schema version |
 

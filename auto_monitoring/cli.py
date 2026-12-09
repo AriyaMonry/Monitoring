@@ -73,7 +73,7 @@ def installer_main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--auto-install-deps",
         action="store_true",
-        help="install: install missing system packages via the package manager (explicit consent).",
+        help="install: explicitly install missing packages via the detected distro manager; Arch remains manual-only.",
     )
     parser.add_argument(
         "--force",
