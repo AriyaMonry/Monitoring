@@ -3,6 +3,29 @@
 All notable changes to Auto-Monitoring are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/) and versions follow semver.
 
+## [Unreleased]
+
+### Fixed
+- Keep journal, systemd, time-sync, and port probe exceptions isolated so later
+  probes and blindness tracking still run.
+- Treat state and outbox checkpoint failures as unsuccessful monitoring cycles,
+  while still attempting the final state save.
+- Report daemon health through systemd status and exit nonzero after three
+  consecutive failed cycles so the service can restart.
+- Require explicit consent for stdout-only installation; non-interactive mode
+  never prompts and closed input cannot approve silent monitoring.
+- Validate configuration before checking or installing feature-specific
+  dependencies, including CA certificates for external alert backends.
+- Stage installation files and restore the previous managed installation and
+  service state when replacement, startup, or the unforced test alert fails.
+- Record alert overflow and expiry, retaining one coalesced loss-summary notice
+  outside the bounded ordinary backlog until delivery succeeds.
+
+### Verification
+- Added isolated regression tests for monitoring failures, persistence,
+  unattended installation, rollback, and alert-loss accounting. Actual systemd
+  deployment and outbound delivery still require a server or disposable VM test.
+
 ## [2.0.0] - 2026-10-23
 
 ### Added
