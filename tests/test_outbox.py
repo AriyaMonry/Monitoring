@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import copy
 import tempfile
 import unittest
@@ -97,7 +99,7 @@ class OutboxTests(unittest.TestCase):
         self.assertIn("overflow=3", loss["notice"]["body"])
         self.assertEqual(len(state["outbox"]), runtime.OUTBOX_MAX_ITEMS)
         delivered = Mock(return_value=True)
-        self.assertEqual(runtime.flush_outbox(state, delivered, retry_at), runtime.OUTBOX_MAX_ITEMS + 1)
+        self.assertEqual(runtime.flush_outbox(state, delivered, retry_at, max_sends=runtime.OUTBOX_MAX_ITEMS + 1), runtime.OUTBOX_MAX_ITEMS + 1)
         self.assertEqual(delivered.call_args_list[0].args[0]["title"], "Alert delivery loss summary")
         self.assertEqual(state["outbox"], [])
         self.assertNotIn("notice", loss)
@@ -138,7 +140,7 @@ class OutboxTests(unittest.TestCase):
     def test_new_summary_counts_only_losses_since_previous_summary(self) -> None:
         state = {}
         self.enqueue(state, runtime.OUTBOX_MAX_ITEMS + 2)
-        runtime.flush_outbox(state, Mock(return_value=True), self.NOW)
+        runtime.flush_outbox(state, Mock(return_value=True), self.NOW, max_sends=runtime.OUTBOX_MAX_ITEMS + 1)
         self.enqueue(state, runtime.OUTBOX_MAX_ITEMS + 1)
         loss = state["outbox_loss"]
         self.assertEqual(loss["overflow"], 3)
@@ -160,16 +162,18 @@ class OutboxTests(unittest.TestCase):
         self.assertEqual(runtime.flush_outbox(state, succeeded, self.NOW + 40), 1)
         self.assertEqual(state["outbox"], [])
 
-    def test_existing_retry_allows_due_alert_past_one_in_backoff(self) -> None:
+    def test_retry_preserves_order_until_oldest_alert_is_due(self) -> None:
         state = {}
         self.enqueue(state, 2)
         failed = Mock(return_value=False)
         runtime.flush_outbox(state, failed, self.NOW)
         failed.assert_called_once()
         delivery = Mock(return_value=True)
-        self.assertEqual(runtime.flush_outbox(state, delivery, self.NOW + 5), 1)
-        self.assertEqual(delivery.call_args.args[0]["title"], "alert-1")
-        self.assertEqual([a["title"] for a in state["outbox"]], ["alert-0"])
+        self.assertEqual(runtime.flush_outbox(state, delivery, self.NOW + 5), 0)
+        delivery.assert_not_called()
+        self.assertEqual([a["title"] for a in state["outbox"]], ["alert-0", "alert-1"])
+        self.assertEqual(runtime.flush_outbox(state, delivery, self.NOW + 40), 2)
+        self.assertEqual([call.args[0]["title"] for call in delivery.call_args_list], ["alert-0", "alert-1"])
 
     def test_notice_backoff_caps_without_expiry_or_recursive_loss(self) -> None:
         state = {}
@@ -190,6 +194,45 @@ class OutboxTests(unittest.TestCase):
             self.assertEqual(state["outbox_loss"]["expired"], runtime.OUTBOX_MAX_ITEMS)
             now = notice["next_try"]
         self.assertEqual(failed.call_count, 14)
+
+    def test_delayed_incident_alert_is_delivered_before_its_recovery(self) -> None:
+        state = {}
+        with patch.object(runtime.time, "time", return_value=self.NOW):
+            runtime.enqueue_alert(state, "CPU alert", "hot")
+        for offset in (0, 120, 240, 360):
+            runtime.flush_outbox(state, lambda _: False, self.NOW + offset)
+        with patch.object(runtime.time, "time", return_value=self.NOW + 480):
+            runtime.enqueue_alert(state, "CPU resolved", "healthy")
+        sent = []
+        send = lambda alert: sent.append(alert["title"]) or True
+        runtime.flush_outbox(state, send, self.NOW + 480)
+        self.assertEqual(sent, [])
+        runtime.flush_outbox(state, send, self.NOW + 600)
+        self.assertEqual(sent, ["CPU alert", "CPU resolved"])
+
+    def test_cycle_send_limit_preserves_remaining_backlog(self) -> None:
+        state = {}
+        self.enqueue(state, runtime.OUTBOX_MAX_ITEMS)
+        send = Mock(return_value=True)
+        sent = runtime.flush_outbox(state, send, self.NOW)
+        self.assertEqual(sent, runtime.OUTBOX_MAX_SENDS_PER_CYCLE)
+        self.assertEqual(len(state["outbox"]), runtime.OUTBOX_MAX_ITEMS - sent)
+        self.assertEqual(state["outbox"][0]["title"], f"alert-{sent}")
+
+    def test_monotonic_budget_defers_slow_delivery_without_losing_alerts(self) -> None:
+        state = {}
+        self.enqueue(state, 10)
+        clock = [0.0]
+
+        def slow_success(alert):
+            clock[0] += 11.0
+            return True
+
+        with patch.object(runtime.time, "monotonic", side_effect=lambda: clock[0]):
+            sent = runtime.flush_outbox(state, slow_success, self.NOW, budget_seconds=20)
+        self.assertEqual(sent, 2)
+        self.assertEqual(len(state["outbox"]), 8)
+        self.assertEqual(state["outbox"][0]["title"], "alert-2")
 
     def test_idle_flush_does_not_add_checkpoints(self) -> None:
         save = Mock()

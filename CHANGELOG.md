@@ -5,7 +5,34 @@ All notable changes to Auto-Monitoring are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Reworked the README opening around the agent's distinctive capabilities,
+  followed by a concise Quick Start and dedicated Linux distribution and
+  installation guides.
+- Clarified zero third-party Python dependencies, Arch's manual prerequisites,
+  optional load monitoring, polling-based event detection, and state path
+  safeguards in the README.
+
 ### Fixed
+- Repair code ownership and permissions independently of the bootstrap's
+  `umask 077`, including fresh installations and restrictive source modes.
+- Preserve Python 3.8 compatibility in failed-service incident handling.
+- Read config/state and installer snapshots without following symlinks; restore
+  rollback files atomically, reject FIFOs, and recover invalid state encoding.
+- Keep ordinary alert/recovery messages in FIFO order through backoff, and bound
+  each flush by message count and elapsed time. Bound filesystem waiting across
+  mounts and prioritize previously deferred mounts on subsequent cycles.
+- Treat missing vmstat counters as probe failures and preserve the last valid
+  counter timestamp, preventing false swap activity and false recoveries.
+- Track failures for executed load, swap-activity and reboot probes; require an
+  observed success before announcing recovery and break incident continuity
+  after missing samples. Keep valid settings when config reload fails.
+- Distinguish IPv4/IPv6 listener changes, migrate old port baselines, retain
+  existing ignore patterns, and reject incomplete socket snapshots.
+- Count SSH failures with whitespace in usernames and explicitly identify
+  partial source rankings when the bounded IP table omits attempts.
+- Harden bootstrap PATH, terminal checks and HTTPS redirects, and redact backend
+  credentials from delivery errors.
 - Keep journal, systemd, time-sync, and port probe exceptions isolated so later
   probes and blindness tracking still run.
 - Treat state and outbox checkpoint failures as unsuccessful monitoring cycles,
@@ -22,6 +49,9 @@ All notable changes to Auto-Monitoring are documented here. The format follows
   outside the bounded ordinary backlog until delivery succeeds.
 
 ### Verification
+- Added a local-archive bootstrap-to-installer test, permission and rollback
+  regressions, probe continuity, address-family migration, ordered/bounded
+  delivery, transport credential handling, and file-read safety checks.
 - Added isolated regression tests for monitoring failures, persistence,
   unattended installation, rollback, and alert-loss accounting. Actual systemd
   deployment and outbound delivery still require a server or disposable VM test.

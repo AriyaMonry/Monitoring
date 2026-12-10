@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+# Installation runs privileged commands; use only system administrator paths.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
 REPOSITORY="AriyaMonry/Monitoring"
 BRANCH="main"
 ARCHIVE_URL="https://github.com/${REPOSITORY}/archive/refs/heads/${BRANCH}.tar.gz"
@@ -59,8 +62,10 @@ for arg in "$@"; do
     esac
 done
 
-if [[ "$NON_INTERACTIVE" -eq 0 && ! -r /dev/tty ]]; then
-    fail "ترمینال تعاملی در دسترس نیست؛ تنظیمات را آماده کنید و --non-interactive را بدهید."
+if [[ "$NON_INTERACTIVE" -eq 0 ]]; then
+    if ! ( : <> /dev/tty ) 2>/dev/null; then
+        fail "ترمینال تعاملی در دسترس نیست؛ تنظیمات را آماده کنید و --non-interactive را بدهید."
+    fi
 fi
 
 step "✨" "آماده‌سازی نصب‌کنندهٔ Auto-Monitoring"
@@ -69,7 +74,7 @@ printf '   مخزن: https://github.com/%s (شاخهٔ %s)\n' "$REPOSITORY" "$BR
 if [[ "$AUTO_INSTALL_DEPS" -eq 0 && "$NON_INTERACTIVE" -eq 0 ]]; then
     printf '\n%s📦 در صورت نیاز، اجازهٔ نصب بسته‌های سیستمی را می‌دهید؟ [y/N] %s' \
         "$COLOR_YELLOW" "$COLOR_RESET" > /dev/tty
-    read -r ANSWER < /dev/tty
+    read -r ANSWER < /dev/tty || fail "دریافت پاسخ لغو شد؛ هیچ بسته‌ای نصب نشد."
     if [[ "$ANSWER" =~ ^[Yy]([Ee][Ss])?$ ]]; then
         set -- "$@" --auto-install-deps
         AUTO_INSTALL_DEPS=1
@@ -80,6 +85,7 @@ step "📥" "دریافت نسخهٔ عمومی از GitHub"
 umask 077
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/auto-monitoring-install.XXXXXX")"
 curl --fail --location --silent --show-error \
+    --proto '=https' --proto-redir '=https' \
     --retry 3 --connect-timeout 15 --max-time 300 \
     "$ARCHIVE_URL" --output "$WORK_DIR/source.tar.gz"
 

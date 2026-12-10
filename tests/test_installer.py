@@ -637,8 +637,11 @@ class InstallerTests(unittest.TestCase):
     def test_unit_write_failure_after_package_swap_restores_old_code(self):
         self.existing_install()
         real_replace = Path.replace
+        failed = False
         def failed_replace(path, target):
-            if target == self.unit:
+            nonlocal failed
+            if target == self.unit and not failed:
+                failed = True
                 raise OSError("unit replacement failed")
             return real_replace(path, target)
         with mock.patch.object(Path, "replace", new=failed_replace):
@@ -754,6 +757,100 @@ class InstallerTests(unittest.TestCase):
         runtime._repair_installed_state_files()
         self.assertEqual(list(self.state.iterdir()), [])
         self.state_chown.assert_not_called()
+
+    def test_private_bootstrap_umask_still_installs_readable_root_owned_code(self):
+        package = self.source / "auto_monitoring"
+        package.chmod(0o700)
+        (package / "runtime.py").chmod(0o600)
+        ownership = {}
+        def record_ownership(path, uid, gid, **kwargs):
+            if isinstance(path, int):
+                ownership[os.fstat(path).st_ino] = (uid, gid)
+        old_umask = os.umask(0o077)
+        try:
+            with mock.patch.object(runtime.os, "chown", side_effect=record_ownership):
+                runtime._install_files(runtime.default_config(), True)
+        finally:
+            os.umask(old_umask)
+        expected = {
+            self.install_root: 0o755,
+            self.install_root / "monitor.py": 0o755,
+            self.install_root / "auto_monitoring": 0o755,
+            self.install_root / "auto_monitoring" / "runtime.py": 0o644,
+        }
+        for path, mode in expected.items():
+            with self.subTest(path=path.name):
+                metadata = path.stat()
+                self.assertEqual(metadata.st_mode & 0o777, mode)
+                self.assertEqual(ownership[metadata.st_ino], (0, 0))
+
+    def test_upgrade_repairs_writable_install_root_and_source_package_modes(self):
+        self.existing_install()
+        self.install_root.chmod(0o777)
+        source_package = self.source / "auto_monitoring"
+        source_package.chmod(0o777)
+        (source_package / "runtime.py").chmod(0o666)
+        runtime._install_files(runtime.default_config(), True)
+        self.assertEqual(self.install_root.stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.install_root / "auto_monitoring").stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.install_root / "auto_monitoring" / "runtime.py").stat().st_mode & 0o777, 0o644)
+
+    def test_failed_upgrade_restores_previous_install_root_permissions(self):
+        self.existing_install()
+        self.install_root.chmod(0o700)
+        self.failure = "restart"
+        with self.assertRaises(runtime.AgentError):
+            runtime._install_files(runtime.default_config(), True)
+        self.assert_restored()
+        self.assertEqual(self.install_root.stat().st_mode & 0o777, 0o700)
+
+    def test_rollback_replaces_state_symlink_without_overwriting_its_target(self):
+        self.existing_install()
+        victim = self.root / "unrelated-target"
+        victim.write_bytes(b"private configuration")
+        victim.chmod(0o600)
+        state_file = self.state / "state.json"
+        def unhealthy_start():
+            state_file.unlink()
+            state_file.symlink_to(victim)
+            self.active = "failed"
+            self.start_hook = None
+        self.start_hook = unhealthy_start
+        with self.assertRaisesRegex(runtime.AgentError, "not active"):
+            runtime._install_files(runtime.default_config(), True)
+        self.assert_restored()
+        self.assertFalse(state_file.is_symlink())
+        self.assertEqual(victim.read_bytes(), b"private configuration")
+        self.assertEqual(victim.stat().st_mode & 0o777, 0o600)
+
+    def test_state_snapshot_refuses_symlink_created_after_preflight(self):
+        self.existing_install()
+        victim = self.root / "unrelated-target"
+        victim.write_bytes(b"private configuration")
+        state_file = self.state / "state.json"
+        command = self.command
+        def replace_after_stop(args, **kwargs):
+            result = command(args, **kwargs)
+            if args[1] == "stop" and not state_file.is_symlink():
+                state_file.unlink()
+                state_file.symlink_to(victim)
+            return result
+        with mock.patch.object(runtime, "run_command", side_effect=replace_after_stop):
+            with self.assertRaises(OSError):
+                runtime._install_files(runtime.default_config(), True)
+        self.assertEqual(victim.read_bytes(), b"private configuration")
+        self.assertEqual(self.active, "active")
+        self.assertEqual((self.install_root / "auto_monitoring" / "runtime.py").read_text(), "old package")
+
+    def test_systemd_incidents_advance_without_python39_string_methods(self):
+        class LegacyString(str):
+            def removeprefix(self, prefix):
+                raise AssertionError("str.removeprefix is unavailable in Python 3.8")
+        tracker = runtime.ResourceIncidentTracker(persistence_samples=2, recovery_minutes=1)
+        tracker.observe(LegacyString("unit:example.service"), True, now=0)
+        alerts = mock.Mock()
+        runtime.update_systemd_incidents({"example.service"}, set(), tracker, 1, alerts)
+        alerts.assert_called_once_with("⚙️ Service Failed", "example.service has failed.", "critical")
 
     original_install_service_user = staticmethod(runtime.install_service_user)
 

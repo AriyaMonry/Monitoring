@@ -28,7 +28,7 @@ def monitor_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        cfg = runtime.load_config(runtime.CONFIG_PATH)
+        cfg = runtime.load_config(runtime.CONFIG_PATH, required=True)
     except (OSError, ValueError, configparser.Error) as exc:
         raise runtime.AgentError(f"invalid configuration: {exc}") from exc
     runtime.configure_logging_from_config(cfg)

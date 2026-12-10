@@ -1,118 +1,136 @@
 # 🛡️ Auto-Monitoring System
 
-### ❕ A lightweight, zero-dependency, anti-spam monitoring agent for Linux servers.
+### Your server needs attention. Your inbox doesn't need the noise.
+
+Catch sustained resource pressure, failed services, and critical host events with a lightweight Linux agent that sends alerts to **Telegram or your Webhook**. Built-in persistence, duplicate suppression, and recovery checks help turn server noise into useful notifications.
 
 ![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)
 ![Systemd](https://img.shields.io/badge/systemd-integrated-brightgreen.svg)
-![Zero Dependency](https://img.shields.io/badge/dependencies-0-success.svg)
+![No pip packages](https://img.shields.io/badge/pip_packages-0-success.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
-**Current release: `2.0.0`**
+**Current release: `2.0.0`** · Python standard library only · MIT licensed
 
-Designed for DevOps engineers who hate alert fatigue. Auto-Monitoring tracks critical host metrics and operational events, utilizing smart persistence and cooldown logic to ensure you only get notified when something is actually broken. It monitors itself too: a blind probe or a hung daemon is alerted or restarted, never silent.
+**One agent across your Linux fleet:** Debian, Ubuntu, Fedora, Rocky Linux, AlmaLinux, RHEL, CentOS Stream, openSUSE Leap/Tumbleweed, and Arch Linux. The installer detects the distribution and its package manager; Arch dependencies are installed manually.
 
-> **Supported platforms:** the installer targets Linux distributions running systemd as PID 1. The supported matrix is:
->
-> | Distribution family | Package manager | Automatic dependency install | Notes |
-> | :--- | :--- | :--- | :--- |
-> | Debian, Ubuntu | `apt-get` | Yes, with `--auto-install-deps` | Uses the same shared monitoring configuration. |
-> | Fedora | `dnf` | Yes, with `--auto-install-deps` | Requires Python 3.8+ and systemd. |
-> | Rocky Linux, AlmaLinux | `dnf`, then `yum` | Yes, with `--auto-install-deps` | Uses the shared RHEL-family package mapping. |
-> | RHEL, CentOS Stream | `dnf`, then `yum` | Yes, with `--auto-install-deps` | Legacy CentOS Linux is outside the target matrix. |
-> | openSUSE Leap, Tumbleweed | `zypper` | Yes, with `--auto-install-deps` | Requires systemd as PID 1. |
-> | Arch Linux | `pacman` | No | Install dependencies manually; the installer never runs `pacman -Sy` because it can cause partial upgrades. |
->
-> The monitoring configuration is distribution-independent. All targets require Python 3.8+ and systemd as PID 1. The installer reads `/etc/os-release` (falling back to `/usr/lib/os-release`) and selects only the package manager allowed for that distribution family, even when other package-manager binaries are present. A recognized `ID` takes precedence over `ID_LIKE`; derivatives can inherit a known family through `ID_LIKE`. Alpine Linux is not supported because it does not use systemd by default. Unknown distributions are not automatically assigned a package manager, but can still satisfy prerequisites manually.
+| What makes it useful | What you get |
+| :--- | :--- |
+| 🔕 **Alerts with noise control** | Consecutive bad samples before resource alerts, duplicate suppression, sustained recovery checks, and an NTP boot grace period. |
+| 🧠 **Host health in one place** | CPU, optional load average, RAM, swap usage **and active swap thrashing**, disk space, and inode usage. |
+| 🔐 **Critical events covered** | SSH failure summaries and source IPs, kernel OOM events, failed systemd services, reboots, NTP synchronization loss, and TCP/UDP listener changes with a `/proc` fallback. |
+| 📊 **Useful network accounting** | Daily RX/TX quotas, physical-interface filtering to reduce double counting, and aggregated error/drop reports with a minimum event threshold. |
+| 📱 **Delivery that can retry** | Telegram, JSON Webhooks, or local stdout; a persistent queue that preserves alert/recovery order, retries with backoff, and reports losses from queue limits. |
+| 👁️ **A monitor that watches itself** | Probe failure/recovery alerts, systemd health status and watchdog restarts, crash tracebacks, and timeouts for hung filesystem probes. |
+| 🛡️ **Security built into deployment** | A dedicated service user, root-owned configuration, a hardened systemd sandbox, hidden token prompts, HTTPS for bearer tokens, and redirect refusal. |
+| ⚙️ **Your thresholds, your workflow** | Interactive setup, reusable saved settings, unattended installation, per-feature switches, interface/port filters, and configuration reloads every cycle. |
+| 🪶 **Small operational footprint** | No third-party Python packages; atomic state saves, container-awareness warnings, quota-aware load scaling, and staged upgrades with rollback of managed files and service state. |
 
-The matrix describes installer policies, not certification of every distribution
-release. Python 3.8+ must be available before the installer starts. Older systemd
-versions may ignore newer sandbox directives with a warning. Leap and Tumbleweed,
-and RPM systems with SELinux enabled, should each be validated on a real system;
-the automated installer tests simulate distribution metadata and package commands.
+[Quick Start](#quick-start) · [Supported Linux distributions](#supported-linux-distributions) · [Installation options](#installation-options)
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
-Install directly from the public GitHub repository with one command:
+**Start monitoring with one command.** Use a Linux host with systemd running as PID 1, Python 3.8+, `curl`, `tar`, and sudo/root access:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AriyaMonry/Monitoring/main/install.sh | sudo bash
 ```
 
-The installer downloads the current `main` source, checks the host, asks before installing any missing system packages, then collects and validates configuration. It installs and starts the hardened `systemd` service. Keep the terminal open to answer the configuration prompts.
+Keep the terminal open: choose your checks, thresholds, and Telegram or Webhook credentials. The bootstrap downloads the current `main` source and asks whether missing system packages may be installed. The Python installer validates your settings, checks the selected prerequisites, tests the configured remote alert backend, and starts the hardened service.
 
-If you already cloned the repository, you can run the installer locally:
+**Already cloned the repository?** Run the same setup locally:
 
 ```bash
 sudo python3 install.py install
 ```
 
-*The installer checks prerequisites for the selected configuration, creates the `systemd` service with a hardened sandbox, and applies least-privilege permissions.*
+**See it running:**
 
-To allow dependency installation on Debian/Ubuntu, Fedora, Rocky/AlmaLinux,
-RHEL/CentOS Stream, or openSUSE, explicitly opt in:
+```bash
+systemctl status auto-monitoring
+journalctl -u auto-monitoring -f
+```
+
+The agent uses no third-party Python packages. Linux tools and CA certificates may still be required for the checks and alert backend you enable; see the installation options below.
+
+---
+
+## Supported Linux distributions
+
+**Keep one monitoring configuration across different Linux distributions.** The installer reads the host's distribution metadata and selects the matching package manager.
+
+| Distribution family | Package manager | Automatic dependency installation |
+| :--- | :--- | :--- |
+| Debian, Ubuntu | `apt-get` | Yes, with `--auto-install-deps` |
+| Fedora | `dnf` | Yes, with `--auto-install-deps` |
+| Rocky Linux, AlmaLinux | `dnf`, falling back to `yum` | Yes, with `--auto-install-deps` |
+| RHEL, CentOS Stream | `dnf`, falling back to `yum` | Yes, with `--auto-install-deps` |
+| openSUSE Leap, Tumbleweed | `zypper` | Yes, with `--auto-install-deps` |
+| Arch Linux | `pacman` | Manual dependencies; the agent can then be installed normally |
+
+All targets require Python 3.8+ and systemd as PID 1. Arch preparation is shown below. Alpine Linux is outside the supported matrix because the installer requires systemd; legacy CentOS Linux is also outside the target matrix.
+
+The installer reads `/etc/os-release`, falling back to `/usr/lib/os-release`. A recognized `ID` takes precedence over `ID_LIKE`; derivatives can inherit a known family through `ID_LIKE`. Unknown distributions can satisfy prerequisites manually, but are not assigned a package manager automatically.
+
+This matrix describes installer support, not certification of every distribution release. Automated tests simulate distribution metadata and package commands. Older systemd versions may ignore newer sandbox directives; openSUSE releases and RPM systems with SELinux enabled should also be validated on a real host.
+
+---
+
+## Installation options
+
+### Allow missing system packages
+
+For local installation on Debian/Ubuntu, Fedora, Rocky/AlmaLinux, RHEL/CentOS Stream, or openSUSE, explicitly allow the installer to install missing prerequisites:
 
 ```bash
 sudo python3 install.py install --auto-install-deps
 ```
 
-On Arch Linux, first review and run the manual command below. It includes a full
-system upgrade to avoid partial upgrades; the installer never runs it for you.
-It covers the default monitoring features and HTTPS alert backends:
+Without this flag, missing tools and the package names for your distribution are reported before installation proceeds. The interactive bootstrap offers the same choice. Python must already be available before either installer starts.
+
+### Prepare Arch Linux
+
+Install dependencies manually, then use the bootstrap command above or the local installer below. This package command covers the default checks and HTTPS alert backends and includes a full system upgrade to avoid partial upgrades; the installer never runs it for you.
 
 ```bash
 sudo pacman -Syu --needed python systemd iproute2 shadow coreutils ca-certificates
 sudo python3 install.py install
 ```
 
-If dependencies are missing, the installer reports the missing tools and the
-package names for the detected family. `--non-interactive` only suppresses
-configuration prompts and does not permit package installation. The same
-`config.ini` format works across all six target groups.
+### Install without prompts
 
-For unattended installation, prepare `/etc/auto-monitoring/config.ini` first and pass the supported installer flags through the bootstrap script. For example:
+Prepare `/etc/auto-monitoring/config.ini` with a working Telegram or Webhook backend first, then pass the supported flags through the bootstrap:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AriyaMonry/Monitoring/main/install.sh | sudo bash -s -- --non-interactive --auto-install-deps
 ```
 
-Use `--force` only if you intentionally want to proceed with the `stdout` alert backend or a failing test alert. The `stdout` backend sends no remote notifications.
+For a local checkout, use `sudo python3 install.py install -y --auto-install-deps`. Non-interactive mode reuses saved configuration and never prompts; it does not itself grant permission to install packages. The `stdout` backend sends no remote notifications and requires explicit interactive confirmation or `--force`. Closed standard input cannot approve it.
 
-**All CLI commands:**
+### Commands and flags
 
 | Command | Purpose |
 | :--- | :--- |
-| `install.py install` | Interactive installation (systemd unit, user, config) |
-| `install.py uninstall` | Remove the service and `/opt` copy (keeps config and state for review) |
-| `monitor.py run` | Start the monitoring daemon (used by the systemd unit) |
-| `monitor.py check` | Run one monitoring cycle and exit (auto-drops to the service user when run as root) |
+| `install.py install` | Interactive installation: user, config, and systemd service |
+| `install.py uninstall` | Remove the service and `/opt` copy; keep config and state for review |
+| `monitor.py run` | Start the monitoring daemon; used by the systemd unit |
+| `monitor.py check` | Run one cycle and exit; root runs drop to the service user |
 | `monitor.py test-alert` | Send one test alert through the configured backend |
 | `python3 -m unittest discover -v` | Run the isolated test files under `tests/` |
 
-The old `Auto-Monitoring.py` path remains as a compatibility launcher, but it
-does not contain the monitoring or installation implementation anymore.
+The old `Auto-Monitoring.py` path remains as a compatibility launcher. Use `monitor.py` for monitoring and `install.py` for installation.
 
-**Installer flags:**
-
-| Flag | Purpose |
+| Installer flag | Purpose |
 | :--- | :--- |
-| `-y`, `--non-interactive` | Install with existing or default settings, no prompts |
-| `--auto-install-deps` | Explicitly consent to installing missing packages (`apt-get`, `dnf`, `yum`, or `zypper`; Arch dependencies remain manual) |
-| `--force` | Continue even if the test alert fails or the backend is `stdout` |
-| `--version` | Show agent version and state schema version |
+| `-y`, `--non-interactive` | Reuse existing or default settings without prompts |
+| `--auto-install-deps` | Allow missing packages via `apt-get`, `dnf`, `yum`, or `zypper`; Arch remains manual |
+| `--force` | Proceed with the `stdout` backend or a failing test alert |
+| `--version` | Show the agent version and state schema version |
 
-For unattended installation, prepare `/etc/auto-monitoring/config.ini` with a
-working Telegram or Webhook backend, then use `-y`. This mode never prompts.
-The `stdout` backend requires explicit interactive confirmation or `--force`;
-closed standard input cannot silently approve it. Missing packages are installed
-only with `--auto-install-deps`, after configuration has been validated.
+### Upgrade with recovery
 
-Installation stages the new code before stopping an existing service. A failed
-file replacement, service operation, or unforced test alert restores the previous
-managed files and service state. Packages and account/group changes are not
-rolled back. If recovery itself fails, the installer reports the retained backup
-location for manual recovery.
+Installation stages new code before stopping an existing service. Installed code is root-owned, with traversable directories and readable Python files even when the bootstrap uses a private `umask`. A failed file replacement, service operation, or unforced test alert restores the previous managed files and service state. Packages and account/group changes are not rolled back. If recovery itself fails, the installer reports the retained backup location for manual recovery.
 
 ---
 
@@ -150,8 +168,10 @@ We built this agent to respect your sleep. It uses stateful tracking to filter o
 *   **Persistence (The Delay):** A CPU spike to 100% for 5 seconds isn't an emergency. The system requires multiple consecutive bad samples (e.g., 3 cycles = 6 minutes) before elevating an incident to `Active`. This debounce also applies to systemd failed units and NTP desynchronization.
 *   **Suppression (The Silence):** Once an incident is `Active`, duplicate alerts are suppressed. You get one notification, not a flood.
 *   **Recovery (The All-Clear):** An issue is only marked `Resolved` when the resource stays continuously healthy for a full Recovery Window (e.g., 10 continuous minutes).
+*   **Missing samples:** a failed or disabled resource check breaks the observed persistence/recovery sequence. Disabling a failed probe does not announce recovery; that requires a successful observation after it is enabled again.
 *   **Boot Grace:** After a reboot, NTP checks wait 5 minutes before judging time synchronization — a normal boot never emits a "Problem + Restored" pair.
 *   **Delivery limits:** the persistent retry queue holds up to 100 ordinary alerts for up to 24 hours. Overflow and expiry are counted, and one separate, coalesced loss-summary notice is retained until the backend accepts it. This makes dropped alerts visible; it does not recover their original contents or guarantee exactly-once delivery.
+*   **Ordered, bounded retries:** ordinary alerts stay in FIFO order, so a recovery cannot overtake its queued incident alert. Each cycle sends at most 20 messages and starts no further sends after a 30-second delivery budget; a send or state checkpoint already in progress finishes under its own timeout or I/O behavior. Remaining messages stay queued.
 
 ---
 
@@ -164,29 +184,34 @@ Run `sudo python3 install.py install` again to reuse or change saved settings. W
 A safe, secret-free template is available at `config.example.ini`. You can also edit the configuration file directly. The file is re-read **every monitoring cycle** — edits apply without restarting the service.
 
 ### Resource Thresholds
+
 | Feature | Default | Description |
 | :--- | :--- | :--- |
-| 🧠 **CPU / Load** | `80%` | Monitors sustained high CPU utilization and load averages. |
+| 🧠 **CPU** | `80%` | Monitors sustained CPU utilization using tick deltas. |
+| 📈 **Load Average** | `150%`, disabled by default | Optional 1-minute load average as a percentage of usable CPU cores. |
 | 💾 **RAM** | `80%` | Detects memory starvation. |
 | 🔄 **Swap** | `80%` | Alerts on high swap space usage. |
 | 🔁 **Swap Activity** | `500 pages/s` | Alerts on real swap thrashing (pswpin/pswpout rate), separate from sticky swap usage. |
 | 💽 **Disk Space** | `80%` | Tracks filesystem capacity across standard mounts. |
-| 📁 **Inodes** | `80%` | Prevents "No space left on device" errors due to inode exhaustion. |
+| 📁 **Inodes** | `80%` | Warns about inode exhaustion before new files can no longer be created. |
 
 *   *Polling Interval:* `120s` | *Persistence:* `3 samples` | *Recovery:* `10 mins`
 
 ### Aggregation & Events
+
 | Feature | Default Logic | Description |
 | :--- | :--- | :--- |
 | 📊 **Network Traffic** | `300 GB / day` | Daily RX/TX quotas — **physical interfaces only by default** (see migration note below). |
 | 🌐 **Net Errors** | `12h window`, min 10 events | Aggregates packet errors and drops; single-packet noise is suppressed (`network_error_min`). |
-| 🔐 **SSH Failures** | `12h window` | Failed logins and top 5 source IPs; counts each attempt once and is resistant to spoofed usernames in sshd logs. |
-| 💀 **OOM Killer** | `Immediate` | Instantly detects Linux Out-Of-Memory events via journald. |
+| 🔐 **SSH Failures** | `12h window` | Failed logins and top tracked source IPs; handles whitespace in usernames and uses the final source address. Tracks at most 2,000 IPs per window; reports omitted-attempt counts and marks rankings partial when that limit is reached. |
+| 💀 **OOM Killer** | `Next monitoring cycle` | Detects kernel Out-Of-Memory events via journald without resource-alert persistence delays. |
 | ⚙️ **Systemd** | `Debounced` | Flags services that remain in a `failed` state (3 samples). |
+| 🔄 **Reboots** | `Next monitoring cycle` | Detects a changed boot ID between saved monitoring cycles. |
 | 🕐 **Time Sync** | `Debounced` | Alerts if NTP synchronization drops (3 samples + boot grace). |
-| 🔌 **Ports** | `Immediate` | Identifies newly opened/closed TCP/UDP listening ports; ignore list configurable (`port_ignore_patterns`). |
+| 🔌 **Ports** | `Next monitoring cycle` | Identifies newly opened/closed TCP/UDP listening ports; ignore list configurable (`port_ignore_patterns`). |
 
 ### Monitoring Options (new in 1.1.x)
+
 | Key | Default | Description |
 | :--- | :--- | :--- |
 | `traffic_physical_only` | `true` | Count traffic only on interfaces with a physical device (bonds, VLANs, WireGuard, tailscale, libvirt bridges are virtual layers over a parent NIC — summing both double-counts). |
@@ -194,6 +219,19 @@ A safe, secret-free template is available at `config.example.ini`. You can also 
 | `network_error_min` | `10` | Minimum total errors/drops per window before a report is sent. |
 | `ignore_interfaces` | `lo,docker*,veth*,br-*` | Interfaces excluded from all network accounting. |
 | `udp_ephemeral_port_min` | `0` (auto) | UDP ports above this are treated as ephemeral; `65536` tracks all UDP (e.g. WireGuard). |
+
+Listening-port comparisons retain the address family: IPv4 uses `tcp`/`udp`,
+and IPv6 uses `tcp6`/`udp6`. Existing ignore patterns such as `tcp *:443`
+continue to match both families; use `tcp6 *:443` to ignore only IPv6.
+The first successful check migrates older family-collapsed state without
+reporting the format change itself as a port event. Subsequent IPv4/IPv6
+listener changes are reported independently.
+
+Filesystem checks share a 30-second waiting budget per cycle, with a maximum
+10-second wait per mount. Deferred mounts get priority on following cycles;
+failed or deferred mounts remain visible as failed probes. Swap activity keeps
+its last valid counter sample and timestamp across a read failure, so missing
+data cannot become a zero baseline or a false activity spike.
 
 ---
 
@@ -246,8 +284,8 @@ the same logger before returning a non-zero exit code.
 ## 🔐 Security & Hardening
 
 * **Least privilege:** the `auto-monitoring` system user has no shell and only the `systemd-journal` supplementary group — it reads journals, not `/var/log/*`.
-* **Immutable config:** `/etc/auto-monitoring/` is `root:root 0755` and `config.ini` is `root:auto-monitoring 0640`. A compromised service can read its config but never rewrite it. `state.json` stays service-owned in `/var/lib/auto-monitoring/` (mode 0750).
-* **Symlink-proof state handling:** lock files, state, and config are opened with `O_NOFOLLOW` and ownership changes never follow symlinks; a root-run `check` drops privileges to the service user before touching state files.
+* **Immutable config:** `/etc/auto-monitoring/` is `root:root 0755` and `config.ini` is `root:auto-monitoring 0640`. A compromised service can read its config but never rewrite it. `state.json` stays service-owned with mode 0640 inside `/var/lib/auto-monitoring/` (directory mode 0750).
+* **State path safeguards:** lock, state, and config reads use no-follow descriptors; state/config reads also traverse parent directories through no-follow descriptors and reject non-regular files. Installer snapshots use no-follow reads, and rollback atomically replaces saved files. A root-run `check` drops privileges to the service user before touching state files.
 * **Credential safety:** a webhook bearer token requires `https://`; HTTP redirects are refused so credentials are never forwarded cross-host; tokens are redacted from logs and hidden during prompting (`getpass`).
 * **Sandboxed systemd unit:** `NoNewPrivileges`, `ProtectSystem=full`, `ProtectKernel*`, `ProtectClock/Hostname`, `PrivateTmp/PrivateDevices`, `CapabilityBoundingSet=` (empty), `RestrictAddressFamilies` (netlink kept for `ss`), `SystemCallFilter=@system-service`, `MemoryDenyWriteExecute`, and `WatchdogSec=15min` — the daemon pings the watchdog; if it ever hangs, systemd restarts it instead of leaving a blind "active" unit.
 * **Self-monitoring:** after N consecutive probe failures the agent alerts that it is blind (and again when it recovers); a hung mount is skipped with a warning instead of blocking the cycle.

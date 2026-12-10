@@ -95,6 +95,7 @@ NTP_BOOT_GRACE_SECONDS = 300
 # Hard timeout for statvfs on a single mount: hung network filesystems must
 # not block the whole monitoring cycle.
 MOUNT_PROBE_TIMEOUT_SECONDS = 10.0
+MOUNT_PROBE_BUDGET_SECONDS = 30.0
 
 # Standard system binary directories to ensure tools like `ss`, `useradd`, and
 # `systemctl` are discoverable even under restricted `su` or `sudo` PATHs.
@@ -113,6 +114,7 @@ STANDARD_SBIN_PATHS = (
 MOUNT_PROBE_MAX_ACTIVE_THREADS = 64
 _MOUNT_PROBE_LOCK = threading.Lock()
 _MOUNT_PROBE_ACTIVE: dict[str, threading.Thread] = {}
+_MOUNT_PROBE_DEFERRED: list[str] = []
 
 
 def ensure_standard_path() -> None:
@@ -144,6 +146,8 @@ OUTBOX_MAX_ITEMS = 100
 OUTBOX_MAX_AGE_SECONDS = 24 * 3600
 OUTBOX_BACKOFF_BASE_SECONDS = 30
 OUTBOX_BACKOFF_MAX_SECONDS = 1800
+OUTBOX_MAX_SENDS_PER_CYCLE = 20
+OUTBOX_FLUSH_BUDGET_SECONDS = 30.0
 ALERT_MAX_CHARS = 4000
 
 # SSH aggregation: bound the number of distinct source IPs stored in state.json
@@ -156,13 +160,15 @@ SSH_TOP_SOURCES = 5
 JOURNAL_MAX_ENTRIES_PER_CYCLE = 10000
 
 DEFAULT_EPHEMERAL_PORT_START = 32768
+PORT_KEY_VERSION = 2
 NETWORK_ERROR_KEYS = ("rx_errors", "tx_errors", "rx_drops", "tx_drops")
 
 # Only canonical per-attempt sshd failure lines are counted. The "Invalid user
 # <u> from <ip>" preauth line and the trailing "maximum authentication attempts
 # exceeded" line accompany the same attempt and would double-count it.
 SSH_FAILURE_LINE_RE = re.compile(
-    r"Failed (?:password|publickey|keyboard-interactive(?:/pam)?|none) for (?:invalid user )?\S+ from"
+    r"^Failed (?:password|publickey|keyboard-interactive(?:/pam)?|none) for "
+    r".+ from\s+[0-9a-fA-F:.]+\s+port\s+\d+(?:\s|$)"
 )
 # sshd logs usernames verbatim (no escaping/quotes), so a crafted username like
 # "x from 8.8.8.8 port 22" injects a fake "from <ip> port <N>" earlier in the
@@ -514,6 +520,10 @@ def _validate_webhook_url(url: str, bearer: str = "") -> None:
     parsed_url = urllib.parse.urlparse(url)
     if parsed_url.scheme not in {"http", "https"} or not parsed_url.netloc:
         raise ValueError("webhook_url must be a valid http:// or https:// URL")
+    if any(ord(character) < 32 or ord(character) == 127 for character in url):
+        raise ValueError("webhook_url must not contain control characters")
+    if any(ord(character) < 32 or ord(character) == 127 for character in bearer):
+        raise ValueError("webhook bearer token must not contain control characters")
     if bearer and parsed_url.scheme != "https":
         # The Bearer credential must never travel over plaintext http://.
         raise ValueError("webhook_bearer_token requires an https:// webhook_url")
@@ -667,20 +677,53 @@ def write_config(cfg: dict[str, Any], path: Path = CONFIG_PATH) -> None:
         raise
 
 
-def load_config(path: Path = CONFIG_PATH) -> dict[str, Any]:
-    """Load and validate configuration from `path`, or return default config if absent."""
-    if path.is_symlink():
-        # A root-run installer/daemon must never read config through a symlink
-        # planted by the service user (config poisoning).
-        raise AgentError(f"refusing to load configuration through a symlink: {path}")
-    if not path.exists():
-        return default_config()
+@contextmanager
+def _open_regular_text(path: Path) -> Iterator[Any]:
+    """Read a regular file through a no-follow descriptor, without FIFO hangs."""
+    path = Path(os.path.abspath(path))
+    # Walk parent directories through descriptors too: a path precheck alone
+    # leaves a race if a directory is replaced between checking and opening.
+    directory_fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for component in path.parts[1:-1]:
+            next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = next_fd
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise AgentError(f"refusing to read symlink: {path}") from exc
+        raise
+    finally:
+        os.close(directory_fd)
+    try:
+        mode = os.fstat(fd).st_mode
+        if stat_module.S_ISDIR(mode):
+            raise IsADirectoryError(errno.EISDIR, "expected a regular file", str(path))
+        if not stat_module.S_ISREG(mode):
+            raise AgentError(f"expected a regular file: {path}")
+        handle = os.fdopen(fd, "r", encoding="utf8")
+        fd = -1  # The text handle now owns the descriptor.
+        with handle:
+            yield handle
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def load_config(path: Path = CONFIG_PATH, *, required: bool = False) -> dict[str, Any]:
+    """Load valid configuration; permit defaults for absent files only when optional."""
     parser = configparser.ConfigParser(interpolation=None)
     # ConfigParser.read() silently skips unreadable files. That could make a
     # live daemon fall back to defaults (including stdout alerts) after a
     # permission or I/O problem, so open the file explicitly.
-    with path.open("r", encoding="utf8") as handle:
-        parser.read_file(handle)
+    try:
+        with _open_regular_text(path) as handle:
+            parser.read_file(handle)
+    except FileNotFoundError:
+        if required:
+            raise
+        return default_config()
     cfg = dict_from_parser(parser)
     validate_config(cfg)
     return cfg
@@ -835,11 +878,14 @@ def load_state(path: Path | None = None) -> dict[str, Any]:
     """
     path = path or STATE_PATH
     default: dict[str, Any] = {"schema_version": STATE_SCHEMA_VERSION}
-    if path.is_symlink():
-        raise AgentError(f"refusing to load state through a symlink: {path}")
     try:
-        raw = path.read_text(encoding="utf8")
+        with _open_regular_text(path) as handle:
+            raw = handle.read()
     except FileNotFoundError:
+        return default
+    except UnicodeError as exc:
+        LOGGER.warning("invalid state encoding at %s: %s; creating safe fallback", path, exc)
+        _backup_corrupt_state(path)
         return default
     except OSError as exc:
         raise TransientStateError(f"state file {path} temporarily unreadable: {exc}") from exc
@@ -1119,7 +1165,7 @@ def ssh_source_ip(message: str) -> str | None:
 
 def new_ssh_window(now: float) -> dict[str, Any]:
     """Create a fresh SSH authentication failure aggregation window."""
-    return {"started": float(now), "total": 0, "sources": {}}
+    return {"started": float(now), "total": 0, "sources": {}, "untracked_attempts": 0}
 
 
 def record_ssh_failure(window: dict[str, Any], ip: str) -> None:
@@ -1131,6 +1177,8 @@ def record_ssh_failure(window: dict[str, Any], ip: str) -> None:
         window["sources"] = sources
     if ip in sources or len(sources) < SSH_MAX_TRACKED_SOURCES:
         sources[ip] = int(sources.get(ip, 0)) + 1
+    else:
+        window["untracked_attempts"] = int(window.get("untracked_attempts", 0)) + 1
 
 
 def is_oom_event(line: str) -> bool:
@@ -1221,37 +1269,82 @@ def _normalize_local_addr(local: str) -> str:
     fallback run would emit a bogus "port changed" alert.
     """
     host, sep, port = local.rpartition(":")
-    if sep and host in {"*", "0.0.0.0", "[::]"}:
+    if sep and host in {"*", "0.0.0.0", "[::]", "::"}:
         return f"*:{port}"
     return local
 
 
+def _port_key(netid: str, local: str, is_ipv6: bool | None = None) -> str:
+    """Keep the address family in the protocol, even for wildcard listeners.
+
+    IPv4 keeps the historical ``tcp``/``udp`` names; IPv6 uses ``tcp6``/``udp6``.
+    An explicit family is needed for ``ss`` rows whose address is just ``*``.
+    """
+    if netid in {"tcp", "udp", "tcp6", "udp6"}:
+        host = local.rpartition(":")[0]
+        if is_ipv6 is None:
+            is_ipv6 = netid.endswith("6") or ":" in host
+        protocol = netid[:-1] if netid.endswith("6") else netid
+        netid = protocol + ("6" if is_ipv6 else "")
+    return f"{netid} {_normalize_local_addr(local)}"
+
+
 def normalize_port_keys(keys: Iterable[str]) -> set[str]:
-    """Re-normalize persisted port keys so pre-upgrade state compares equal."""
+    """Canonicalize endpoints while retaining any known IPv4/IPv6 distinction."""
     result: set[str] = set()
     for key in keys:
         netid, _, local = str(key).partition(" ")
         if netid and local:
-            result.add(f"{netid} {_normalize_local_addr(local)}")
+            result.add(_port_key(netid, local))
         else:
             result.add(str(key))
     return result
 
 
+def _legacy_port_keys(keys: Iterable[str]) -> set[str]:
+    """Project keys into the old format for one migration comparison.
+
+    Older wildcard keys lost their address family. Compare that representation
+    once to avoid reporting an upgrade itself as an opened or closed port.
+    The next successful cycle stores the complete family-aware baseline.
+    """
+    result: set[str] = set()
+    for key in normalize_port_keys(keys):
+        netid, _, local = key.partition(" ")
+        if netid in {"tcp6", "udp6"}:
+            key = f"{netid[:-1]} {local}"
+        result.add(key)
+    return result
+
+
 def filter_ignored_ports(ports: Iterable[str], patterns: Sequence[str]) -> set[str]:
-    """Drop listening-port keys matching any configured fnmatch ignore pattern."""
+    """Apply ignore globs, keeping historical ``tcp``/``udp`` patterns valid.
+
+    A ``tcp``/``udp`` pattern continues to cover either family, as it did before
+    family information was retained. A ``tcp6``/``udp6`` pattern selects IPv6.
+    """
     selected = set(ports)
     if not patterns:
         return selected
-    return {key for key in selected if not any(fnmatch.fnmatchcase(key, pat) for pat in patterns)}
+    result: set[str] = set()
+    for key in selected:
+        aliases = {key} | _legacy_port_keys((key,))
+        if not any(fnmatch.fnmatchcase(alias, pat) for alias in aliases for pat in patterns):
+            result.add(key)
+    return result
 
 
-def parse_listening_ports(text: str, ephemeral_start: int = DEFAULT_EPHEMERAL_PORT_START) -> set[str]:
+def parse_listening_ports(
+    text: str,
+    ephemeral_start: int = DEFAULT_EPHEMERAL_PORT_START,
+    is_ipv6: bool | None = None,
+) -> set[str]:
     """Return stable `'netid local_address:port'` keys from `ss -H -lntu` output.
 
     Ignores volatile Recv-Q/Send-Q columns and filters out unconnected UDP
     sockets bound to ephemeral client ports (`>= ephemeral_start`). Wildcard
-    addresses are canonicalized via `_normalize_local_addr`.
+    addresses are canonicalized, with IPv6 kept under ``tcp6``/``udp6`` keys.
+    Pass the queried family when ``ss`` may render a wildcard as just ``*``.
     """
     ports: set[str] = set()
     for line in text.splitlines():
@@ -1265,7 +1358,7 @@ def parse_listening_ports(text: str, ephemeral_start: int = DEFAULT_EPHEMERAL_PO
             continue
         if netid.startswith("udp") and port >= ephemeral_start:
             continue
-        ports.add(f"{netid} {_normalize_local_addr(local)}")
+        ports.add(_port_key(netid, local, is_ipv6))
     return ports
 
 
@@ -1319,11 +1412,10 @@ def parse_proc_net_sockets(
         decoded = _decode_proc_net_addr(local_hex, is_ipv6)
         if not decoded:
             continue
-        decoded = _normalize_local_addr(decoded)
         port = int(decoded.rpartition(":")[2])
         if port == 0 or (not is_tcp and port >= ephemeral_start):
             continue
-        ports.add(f"{netid} {decoded}")
+        ports.add(_port_key(netid, decoded, is_ipv6))
     return ports
 
 
@@ -1368,6 +1460,7 @@ class ResourceIncidentTracker:
         self.persistence_samples = max(1, int(persistence_samples))
         self.recovery_seconds = max(60, int(recovery_minutes) * 60)
         self._incidents: dict[str, dict[str, Any]] = {}
+        self._observed: set[str] = set()
 
     def state(self, key: str) -> dict[str, Any]:
         """Return a normalized incident state record for `key`."""
@@ -1393,6 +1486,7 @@ class ResourceIncidentTracker:
         """
         ts = time.time() if now is None else float(now)
         rec = self.state(key)
+        self._observed.add(key)
         status = rec["status"]
         event: str | None = None
         if is_bad:
@@ -1426,6 +1520,16 @@ class ResourceIncidentTracker:
             rec["recovery_since"] = None
         return event
 
+    def skip_unobserved(self) -> None:
+        """Break sample continuity when an existing incident had no observation."""
+        for key in self._incidents.keys() - self._observed:
+            rec = self.state(key)
+            rec["bad_samples"] = 0
+            if rec["status"] == "recovering":
+                rec["status"] = "active"
+            rec["recovery_since"] = None
+        self._observed.clear()
+
     def prune(self, prefix: str, keep: set[str]) -> None:
         """Remove tracked incidents starting with `prefix` that are no longer in `keep`."""
         for key in [k for k in self._incidents if k.startswith(prefix) and k not in keep]:
@@ -1434,6 +1538,7 @@ class ResourceIncidentTracker:
     def load(self, incidents: dict[str, Any] | None) -> None:
         """Adopt previously persisted incident records (sanitized lazily on access)."""
         self._incidents = dict(incidents) if isinstance(incidents, dict) else {}
+        self._observed.clear()
 
     def dump(self) -> dict[str, Any]:
         """Return a JSON-safe copy of incident records for state persistence."""
@@ -1548,10 +1653,15 @@ class AlertSender:
         except Exception as exc:  # noqa: BLE001 - delivery must never kill the cycle
             # Broad on purpose: http.client.IncompleteRead / RemoteDisconnected
             # and other exotic socket errors must degrade to a retry, not abort.
+            detail = _redact_secrets(str(exc))
+            for key in ("telegram_bot_token", "webhook_bearer_token", "webhook_url"):
+                secret = str(self.alerts.get(key, "")).strip()
+                if secret:
+                    detail = detail.replace(secret, "<redacted>")
             LOGGER.error(
                 "alert delivery failed for %s: %s",
                 alert.get("title"),
-                _redact_secrets(str(exc)),
+                detail,
             )
             return False
 
@@ -1631,6 +1741,9 @@ def flush_outbox(
     deliver: Callable[[dict[str, Any]], bool],
     now: float | None = None,
     save: Callable[[], None] | None = None,
+    *,
+    max_sends: int = OUTBOX_MAX_SENDS_PER_CYCLE,
+    budget_seconds: float = OUTBOX_FLUSH_BUDGET_SECONDS,
 ) -> int:
     """Deliver the loss notice, then queued alerts with exponential backoff.
 
@@ -1639,9 +1752,13 @@ def flush_outbox(
     this flush. When `save` is provided, checkpoint after every successful send
     and after any remaining loss/retry updates. Checkpoint errors propagate,
     stopping further delivery with unsent alerts retained in memory. Returns
-    the successful-send count, including a delivered loss notice.
+    the successful-send count, including a delivered loss notice. Ordinary
+    alerts retain FIFO order across retries. Work is bounded by a send count
+    and a monotonic time budget; a send already in progress keeps its own
+    transport timeout. Remaining alerts stay queued for the next cycle.
     """
     now = time.time() if now is None else float(now)
+    deadline = time.monotonic() + max(0.0, budget_seconds)
     outbox = state.get("outbox")
     if not isinstance(outbox, list):
         outbox = []
@@ -1673,8 +1790,14 @@ def flush_outbox(
     delivered = 0
     checkpoint_needed = bool(malformed or expired or overflow)
     for alert in pending:
+        if delivered >= max_sends or time.monotonic() >= deadline:
+            break
         if alert["next_try"] > now:
-            continue
+            if alert is notice:
+                # Loss notices describe discarded entries; their backoff must
+                # not prevent delivery of the remaining ordinary FIFO backlog.
+                continue
+            break
         if deliver(alert):
             delivered += 1
             if alert is notice:
@@ -1837,18 +1960,46 @@ def build_mount_report(
     return mounts
 
 
-def get_mounts(mount_probe: Callable[[str], tuple[int, os.statvfs_result] | None] = _probe_mount_fs) -> list[dict[str, Any]]:
+def get_mounts(mount_probe: Callable[[str], tuple[int, os.statvfs_result] | None] | None = None) -> list[dict[str, Any]]:
     """Collect block and inode usage for real filesystems via `/proc/self/mounts` + `statvfs`.
 
     Sorts mounts by `(len(mount), mount)` before deduplication so canonical mount
     points (such as `/`) always take precedence over longer bind-mount paths, and
     deduplicates Btrfs subvolumes sharing the same underlying block device.
     """
+    global _MOUNT_PROBE_DEFERRED
     try:
         text = Path("/proc/self/mounts").read_text(encoding="utf8")
     except OSError as exc:
         raise AgentError(f"cannot read /proc/self/mounts: {exc}") from exc
-    return build_mount_report(text, mount_probe)
+    deadline = time.monotonic() + MOUNT_PROBE_BUDGET_SECONDS
+    results: dict[str, tuple[int, os.statvfs_result] | None] = {}
+    deferred: list[str] = []
+
+    def sample(mount: str) -> tuple[int, os.statvfs_result] | None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            deferred.append(mount)
+            return None
+        if mount_probe is not None:
+            return mount_probe(mount)
+        return _probe_mount_fs(mount, timeout=min(MOUNT_PROBE_TIMEOUT_SECONDS, remaining))
+
+    # Give mounts skipped on the last cycle priority, while the report still
+    # chooses canonical mount points before deduplicating bind mounts.
+    present = {mount for _, mount, _ in parse_mounts(text)}
+    for mount in _MOUNT_PROBE_DEFERRED:
+        if mount in present:
+            results[mount] = sample(mount)
+
+    def bounded_probe(mount: str) -> tuple[int, os.statvfs_result] | None:
+        if mount not in results:
+            results[mount] = sample(mount)
+        return results[mount]
+
+    report = build_mount_report(text, bounded_probe)
+    _MOUNT_PROBE_DEFERRED = deferred
+    return report
 
 
 def is_physical_interface(name: str) -> bool:
@@ -1930,11 +2081,14 @@ def _get_listening_ports_from_proc(ephemeral_start: int) -> set[str] | None:
     for proc_path, netid, is_ipv6 in specs:
         path = Path(proc_path)
         if not path.exists():
+            if not is_ipv6:
+                return None
             continue
         try:
             text = path.read_text(encoding="utf8")
-        except OSError:
-            continue
+        except OSError as exc:
+            LOGGER.warning("cannot read socket table %s: %s", path, exc)
+            return None  # Partial tables would manufacture closed-port alerts.
         read_any = True
         ports.update(parse_proc_net_sockets(text, netid, is_ipv6, ephemeral_start))
     return ports if read_any else None
@@ -1944,10 +2098,17 @@ def get_listening_ports(configured_ephemeral_min: int = 0) -> set[str] | None:
     """Return active listening TCP/UDP sockets via `ss`, with a `/proc/net` fallback."""
     ephemeral_start = ephemeral_port_start(configured_ephemeral_min)
     if shutil.which("ss"):
-        result = run_command(["ss", "-H", "-lntu"])
-        if result.returncode == 0:
-            return parse_listening_ports(result.stdout, ephemeral_start)
-        LOGGER.warning("ss command failed (%s); falling back to /proc/net", result.stderr.strip())
+        ports: set[str] = set()
+        # Query each family so a wildcard rendered as '*:port' is unambiguous.
+        # Retain no partial result if either query fails.
+        for family in ("-4", "-6"):
+            result = run_command(["ss", "-H", "-lntu", family])
+            if result.returncode != 0:
+                LOGGER.warning("ss %s command failed (%s); falling back to /proc/net", family, result.stderr.strip())
+                break
+            ports.update(parse_listening_ports(result.stdout, ephemeral_start, is_ipv6=family == "-6"))
+        else:
+            return ports
     fallback = _get_listening_ports_from_proc(ephemeral_start)
     if fallback is None:
         LOGGER.warning("unable to read listening ports from ss or /proc/net")
@@ -2098,12 +2259,9 @@ def uptime_seconds() -> float:
 
 
 def get_vmstat() -> dict[str, int]:
-    """Read `/proc/vmstat` into a key/value map (used for pswpin/pswpout rates)."""
+    """Read vmstat counters, refusing a missing or invalid swap sample."""
     data: dict[str, int] = {}
-    try:
-        text = Path("/proc/vmstat").read_text(encoding="utf8")
-    except OSError:
-        return data
+    text = Path("/proc/vmstat").read_text(encoding="utf8")
     for line in text.splitlines():
         parts = line.split()
         if len(parts) != 2:
@@ -2112,6 +2270,8 @@ def get_vmstat() -> dict[str, int]:
             data[parts[0]] = int(parts[1])
         except ValueError:
             continue
+    if any(key not in data or data[key] < 0 for key in ("pswpin", "pswpout")):
+        raise ValueError("/proc/vmstat is missing valid pswpin/pswpout counters")
     return data
 
 
@@ -2126,14 +2286,18 @@ def swap_activity_rate(
     usage, the rate distinguishes active thrashing from pages that merely stay
     on disk since boot.
     """
-    if previous is None or len(previous) < 2 or len(current) < 2 or elapsed_seconds <= 0:
-        return None
     try:
-        swap_in = max(0.0, float(current[0]) - float(previous[0]))
-        swap_out = max(0.0, float(current[1]) - float(previous[1]))
-    except (TypeError, ValueError):
+        if previous is None or len(previous) < 2 or len(current) < 2:
+            return None
+        elapsed = float(elapsed_seconds)
+        counters = [float(value) for value in (*previous[:2], *current[:2])]
+        if not math.isfinite(elapsed) or elapsed <= 0 or any(not math.isfinite(value) or value < 0 for value in counters):
+            return None
+        swap_in = max(0.0, counters[2] - counters[0])
+        swap_out = max(0.0, counters[3] - counters[1])
+    except (TypeError, ValueError, OverflowError):
         return None
-    return max(swap_in, swap_out) / float(elapsed_seconds)
+    return max(swap_in, swap_out) / elapsed
 
 
 _CONTAINER_CGROUP_RE = re.compile(r"\b(?:docker|containerd|kubepods|lxc|libpod)\b")
@@ -2246,7 +2410,7 @@ def record_probe_result(
         blind = {}
         state["blind_alerted"] = blind
     if ok:
-        if failures.get(probe, 0) >= blind_after and blind.get(probe):
+        if blind.get(probe):
             notify(f"👁️ Probe '{probe}' recovered", f"The {probe} probe is producing data again.", "info")
         failures[probe] = 0
         blind.pop(probe, None)
@@ -2271,7 +2435,7 @@ def update_systemd_incidents(
 ) -> None:
     """Advance failed-unit incidents, including healthy recovery samples."""
     tracked = {
-        key.removeprefix("unit:")
+        str(key)[len("unit:"):]
         for key in tracker.dump()
         if str(key).startswith("unit:")
     }
@@ -2924,6 +3088,34 @@ def _repair_installed_state_files() -> None:
         os.close(directory_fd)
 
 
+def _harden_code_path(path: Path, mode: int, *, directory: bool = False) -> None:
+    """Bind ownership and permissions to the same no-follow code descriptor."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    if directory:
+        flags |= os.O_DIRECTORY
+    fd = os.open(path, flags)
+    try:
+        metadata = os.fstat(fd)
+        expected_type = stat_module.S_ISDIR if directory else stat_module.S_ISREG
+        if not expected_type(metadata.st_mode):
+            raise AgentError(f"unexpected installation file type: {path}")
+        # os.chown accepts a descriptor on Linux, avoiding a second path lookup.
+        os.chown(fd, 0, 0)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _harden_code_tree(path: Path) -> None:
+    """Make the staged Python package readable, without service write access."""
+    _harden_code_path(path, 0o755, directory=True)
+    for directory, subdirectories, files in os.walk(path):
+        for name in subdirectories:
+            _harden_code_path(Path(directory) / name, 0o755, directory=True)
+        for name in files:
+            _harden_code_path(Path(directory) / name, 0o644)
+
+
 def _install_files(cfg: dict[str, Any], force: bool) -> None:
     """Stage an upgrade, retaining recovery files until service verification succeeds.
 
@@ -2969,13 +3161,19 @@ def _install_files(cfg: dict[str, Any], force: bool) -> None:
     staged_unit: Path | None = None
 
     def snapshot(path: Path) -> None:
-        if path.exists():
-            backup = staging / f"backup-{len(snapshots)}"
-            metadata = path.stat()
-            shutil.copy2(path, backup)
-            snapshots[path] = (backup, metadata)
-        else:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
             snapshots[path] = None
+            return
+        with os.fdopen(fd, "rb") as source:
+            metadata = os.fstat(source.fileno())
+            if not stat_module.S_ISREG(metadata.st_mode):
+                raise AgentError(f"expected a regular installation file: {path}")
+            backup = staging / f"backup-{len(snapshots)}"
+            with backup.open("xb") as destination:
+                shutil.copyfileobj(source, destination)
+            snapshots[path] = (backup, metadata)
 
     def restore(path: Path) -> None:
         saved = snapshots[path]
@@ -2983,15 +3181,31 @@ def _install_files(cfg: dict[str, Any], force: bool) -> None:
             path.unlink(missing_ok=True)
         else:
             backup, metadata = saved
-            shutil.copy2(backup, path)
-            os.chown(path, metadata.st_uid, metadata.st_gid)
+            # The service owns the state directory and may have replaced its
+            # files since the snapshot. Replace the directory entry atomically;
+            # never copy onto (and therefore follow) the current destination.
+            fd, name = tempfile.mkstemp(prefix=f".{path.name}.restore-", dir=str(path.parent))
+            temporary = Path(name)
+            try:
+                with os.fdopen(fd, "wb") as destination, backup.open("rb") as source:
+                    shutil.copyfileobj(source, destination)
+                    destination.flush()
+                    os.chown(destination.fileno(), metadata.st_uid, metadata.st_gid)
+                    os.fchmod(destination.fileno(), stat_module.S_IMODE(metadata.st_mode))
+                    os.utime(destination.fileno(), ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+                    os.fsync(destination.fileno())
+                temporary.replace(path)
+                _fsync_dir(path.parent)
+            finally:
+                temporary.unlink(missing_ok=True)
 
     try:
         # Source may be the currently installed package. Finish both copies
         # before renaming it, and never copy a package over a running daemon.
         shutil.copytree(PROJECT_ROOT / "auto_monitoring", staging / "package")
+        _harden_code_tree(staging / "package")
         shutil.copy2(MONITOR_ENTRYPOINT.resolve(), staging / "monitor.py")
-        os.chmod(staging / "monitor.py", 0o755)
+        _harden_code_path(staging / "monitor.py", 0o755)
         # Atomic replacement requires the unit's temporary file on /etc's
         # filesystem; /opt and /etc may be separate mounts.
         unit_fd, unit_name = tempfile.mkstemp(prefix=f".{SERVICE_NAME}.", suffix=".tmp", dir=str(service_file.parent))
@@ -3016,6 +3230,7 @@ def _install_files(cfg: dict[str, Any], force: bool) -> None:
         _repair_installed_state_files()
         write_config(cfg, CONFIG_PATH)
         INSTALL_ROOT.mkdir(parents=True, exist_ok=True)
+        _harden_code_path(INSTALL_ROOT, 0o755, directory=True)
         if target_package.exists():
             target_package.rename(staging / "old-package")
             package_moved = True
@@ -3207,6 +3422,7 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
     result = True
     blind_after = max(1, int(monitoring["persistence_samples"]))
     failed_probes: set[str] = set()
+    executed_probes: set[str] = set()
 
     def notify(title: str, body: str, severity: str = "warning") -> None:
         enqueue_alert(state, title, body, severity)
@@ -3216,6 +3432,7 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
         @contextmanager
         def guard() -> Iterator[None]:
             nonlocal result
+            executed_probes.add(probe)
             try:
                 yield
             except Exception as exc:  # noqa: BLE001 - probe isolation is the point
@@ -3225,6 +3442,8 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
         return guard()
 
     def check_resource(name: str, metric: float, threshold: int) -> None:
+        if not math.isfinite(metric) or metric < 0:
+            raise ValueError(f"invalid {name} measurement: {metric!r}")
         event = tracker.observe(name, metric >= threshold, now=now)
         if event == "triggered":
             notify(
@@ -3242,14 +3461,36 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
             LOGGER.info("%s went bad again while recovering; alert already active", name)
 
     try:
+        # Re-enabling a counter probe starts a fresh sampling interval.
+        if not features.get("cpu", True):
+            state.pop("last_cpu_ticks", None)
+        if not features.get("swap", True):
+            state.pop("last_swap_activity", None)
+            state.pop("last_swap_activity_time", None)
+        if not features.get("traffic", True) and isinstance(state.get("traffic"), dict):
+            state["traffic"]["snapshot"] = {}
+        if not features.get("network_errors", True) and isinstance(state.get("network_window"), dict):
+            state["network_window"]["snapshot"] = {}
+
         # Check boot ID early so kernel counter baselines from a previous boot are
         # invalidated before CPU and network deltas are computed.
-        current_boot = boot_id()
+        current_boot = "unknown"
+        if features.get("reboot", True):
+            with probe_context("reboot"):
+                current_boot = boot_id()
+                if current_boot == "unknown":
+                    raise AgentError("cannot read the system boot ID")
+        else:
+            try:
+                current_boot = boot_id()
+            except Exception as exc:
+                LOGGER.warning("cannot read boot ID for counter baselines: %s", exc)
         previous_boot = state.get("boot_id")
         rebooted = bool(previous_boot and current_boot != "unknown" and previous_boot != current_boot)
         if rebooted:
             state.pop("last_cpu_ticks", None)
             state.pop("last_swap_activity", None)
+            state.pop("last_swap_activity_time", None)
             if isinstance(state.get("traffic"), dict):
                 state["traffic"]["snapshot"] = {}
             if isinstance(state.get("network_window"), dict):
@@ -3292,39 +3533,51 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
                 load_percent = 100.0 * get_load_average() / max(1, cpu_count)
                 check_resource("load", load_percent, thresholds["load_percent"])
 
-        # Memory and Swap probes.
-        mem = None
+        # Keep parsing and derived percentages inside the same isolation guard.
         if features.get("ram", True) or features.get("swap", True):
             with probe_context("memory"):
                 mem = get_meminfo()
-        if mem is not None and features.get("ram", True):
-            total = max(mem.get("MemTotal", 1), 1)
-            if "MemAvailable" in mem:
-                available = mem["MemAvailable"]
-            else:
-                available = (
-                    mem.get("MemFree", 0)
-                    + mem.get("Buffers", 0)
-                    + mem.get("Cached", 0)
-                    + mem.get("SReclaimable", 0)
-                )
-            ram_usage = min(100.0, max(0.0, 100.0 * (total - available) / total))
-            check_resource("ram", ram_usage, thresholds["ram"])
+                if features.get("ram", True):
+                    total = mem["MemTotal"]
+                    if total <= 0:
+                        raise ValueError("MemTotal must be positive")
+                    if "MemAvailable" in mem:
+                        available = mem["MemAvailable"]
+                    else:
+                        available = (
+                            mem["MemFree"]
+                            + mem.get("Buffers", 0)
+                            + mem.get("Cached", 0)
+                            + mem.get("SReclaimable", 0)
+                        )
+                    ram_usage = min(100.0, max(0.0, 100.0 * (total - available) / total))
+                    check_resource("ram", ram_usage, thresholds["ram"])
 
-        if mem is not None and features.get("swap", True):
-            swap_total = mem.get("SwapTotal", 0)
-            swap_free = mem.get("SwapFree", 0)
-            swap_usage = min(100.0, max(0.0, 100.0 * (swap_total - swap_free) / swap_total)) if swap_total > 0 else 0.0
-            check_resource("swap", swap_usage, thresholds["swap"])
+                if features.get("swap", True):
+                    swap_total = mem["SwapTotal"]
+                    swap_free = mem["SwapFree"]
+                    if swap_total < 0 or not 0 <= swap_free <= swap_total:
+                        raise ValueError("invalid swap usage counters")
+                    swap_usage = 100.0 * (swap_total - swap_free) / swap_total if swap_total > 0 else 0.0
+                    check_resource("swap", swap_usage, thresholds["swap"])
+
+        if features.get("swap", True):
             # Swap activity rate: sticky usage stays high until reboot, but real
             # thrashing shows up as pswpin/pswpout deltas per second.
             with probe_context("swap_activity"):
                 vmstat = get_vmstat()
-                current_vm = [vmstat.get("pswpin", 0), vmstat.get("pswpout", 0)]
+                current_vm = [vmstat["pswpin"], vmstat["pswpout"]]
+                if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in current_vm):
+                    raise ValueError("invalid pswpin/pswpout counters")
                 previous_vm = state.get("last_swap_activity")
-                cycle_elapsed = now - float(state.get("last_cycle_time", now - int(monitoring["check_interval_seconds"])))
-                rate = swap_activity_rate(previous_vm, current_vm, cycle_elapsed)
+                previous_time = state.get("last_swap_activity_time")
+                try:
+                    sample_elapsed = now - float(previous_time) if previous_time is not None else 0.0
+                except (TypeError, ValueError, OverflowError):
+                    sample_elapsed = 0.0
+                rate = swap_activity_rate(previous_vm, current_vm, sample_elapsed)
                 state["last_swap_activity"] = current_vm
+                state["last_swap_activity_time"] = now
                 if rate is not None and rate >= float(thresholds["swap_rate_pages_per_s"]):
                     if not state.get("swap_activity_alerted"):
                         state["swap_activity_alerted"] = True
@@ -3340,10 +3593,8 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
 
         # Disk block and inode usage probes.
         if features.get("disk", True) or features.get("inode", True):
-            mounts: list[dict[str, Any]] | None = None
             with probe_context("filesystem"):
                 mounts = get_mounts()
-            if mounts is not None:
                 present_mounts: set[str] = set()
                 for mount in mounts:
                     present_mounts.add(mount["mount"])
@@ -3376,46 +3627,48 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
                 failed_probes.add("network")
 
         if features.get("traffic", True) and counters is not None:
-            traffic = state.setdefault("traffic", {})
-            if not isinstance(traffic, dict):
-                traffic = {}
-                state["traffic"] = traffic
-            update_traffic_state(traffic, counters, datetime.now(timezone.utc).strftime("%Y-%m-%d"))
-            rx_total = sum(int(entry[0]) for entry in traffic["totals"].values() if isinstance(entry, list) and len(entry) >= 2)
-            tx_total = sum(int(entry[1]) for entry in traffic["totals"].values() if isinstance(entry, list) and len(entry) >= 2)
-            snapshot = build_traffic_snapshot(rx_total, tx_total)
-            traffic_limit = int(thresholds["traffic_gb_daily"]) * 1_000_000_000
-            if snapshot["total_bytes"] >= traffic_limit and not traffic.get("alerted"):
-                notify(
-                    "📊 Traffic Alert",
-                    f"Total: {snapshot['total_gb_decimal']:.1f} GB\nRX: {snapshot['rx_gb_decimal']:.1f} GB\n"
-                    f"TX: {snapshot['tx_gb_decimal']:.1f} GB\nLimit: {thresholds['traffic_gb_daily']} GB/day",
-                    "warning",
-                )
-                traffic["alerted"] = True
+            with probe_context("network"):
+                traffic = state.setdefault("traffic", {})
+                if not isinstance(traffic, dict):
+                    traffic = {}
+                    state["traffic"] = traffic
+                update_traffic_state(traffic, counters, datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+                rx_total = sum(int(entry[0]) for entry in traffic["totals"].values() if isinstance(entry, list) and len(entry) >= 2)
+                tx_total = sum(int(entry[1]) for entry in traffic["totals"].values() if isinstance(entry, list) and len(entry) >= 2)
+                snapshot = build_traffic_snapshot(rx_total, tx_total)
+                traffic_limit = int(thresholds["traffic_gb_daily"]) * 1_000_000_000
+                if snapshot["total_bytes"] >= traffic_limit and not traffic.get("alerted"):
+                    notify(
+                        "📊 Traffic Alert",
+                        f"Total: {snapshot['total_gb_decimal']:.1f} GB\nRX: {snapshot['rx_gb_decimal']:.1f} GB\n"
+                        f"TX: {snapshot['tx_gb_decimal']:.1f} GB\nLimit: {thresholds['traffic_gb_daily']} GB/day",
+                        "warning",
+                    )
+                    traffic["alerted"] = True
 
         if features.get("network_errors", True) and counters is not None:
-            window = state.get("network_window")
-            if not isinstance(window, dict):
-                window = new_network_window(now)
-                state["network_window"] = window
-            # Accumulate current cycle deltas first so errors occurring in the final
-            # interval of a window are included when the window rolls over.
-            accumulate_network_errors(window, counters)
-            finished = roll_network_window(window, now, window_seconds)
-            if finished and network_errors_significant(finished, monitoring.get("network_error_min", 0)):
-                notify(
-                    "🌐 Network Report",
-                    "\n".join(
-                        [
-                            f"RX errors: {finished['rx_errors']}",
-                            f"TX errors: {finished['tx_errors']}",
-                            f"RX drops: {finished['rx_drops']}",
-                            f"TX drops: {finished['tx_drops']}",
-                        ]
-                    ),
-                    "warning",
-                )
+            with probe_context("network"):
+                window = state.get("network_window")
+                if not isinstance(window, dict):
+                    window = new_network_window(now)
+                    state["network_window"] = window
+                # Accumulate current cycle deltas first so errors occurring in the final
+                # interval of a window are included when the window rolls over.
+                accumulate_network_errors(window, counters)
+                finished = roll_network_window(window, now, window_seconds)
+                if finished and network_errors_significant(finished, monitoring.get("network_error_min", 0)):
+                    notify(
+                        "🌐 Network Report",
+                        "\n".join(
+                            [
+                                f"RX errors: {finished['rx_errors']}",
+                                f"TX errors: {finished['tx_errors']}",
+                                f"RX drops: {finished['rx_drops']}",
+                                f"TX drops: {finished['tx_drops']}",
+                            ]
+                        ),
+                        "warning",
+                    )
 
         # Journald probes: SSH failures and kernel OOM events.
         ssh_enabled = features.get("ssh_failures", True)
@@ -3428,63 +3681,75 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
                 result = False
                 failed_probes.add("journal")
             else:
-                entries, cursor, gap = fetched
-                if gap:
-                    notify(
-                        "📜 Journal Gap",
-                        "The journal cursor was invalid or rotated; entries during the gap may be missing "
-                        "(SSH failures and OOM events from that period are not counted).",
-                        "warning",
-                    )
+                with probe_context("journal"):
+                    entries, cursor, gap = fetched
+                    if gap:
+                        notify(
+                            "📜 Journal Gap",
+                            "The journal cursor was invalid or rotated; entries during the gap may be missing "
+                            "(SSH failures and OOM events from that period are not counted).",
+                            "warning",
+                        )
+                    ssh_window = state.get("ssh_window")
+                    if not isinstance(ssh_window, dict):
+                        ssh_window = new_ssh_window(now)
+                        state["ssh_window"] = ssh_window
+                    oom_lines: list[str] = []
+                    for entry in entries:
+                        message = entry_message(entry)
+                        if not message:
+                            continue
+                        if entry.get("_TRANSPORT") == "kernel":
+                            if oom_enabled and is_oom_event(message):
+                                oom_lines.append(message)
+                        elif ssh_enabled and is_sshd_entry(entry) and is_ssh_failed_attempt_line(message):
+                            source = ssh_source_ip(message)
+                            if source:
+                                record_ssh_failure(ssh_window, source)
+                    if oom_lines:
+                        # One OOM event emits multiple kernel lines; send a single alert per cycle.
+                        primary = next((line for line in oom_lines if "killed process" in line.lower()), oom_lines[0])
+                        extra = len(oom_lines) - 1
+                        body = primary[:500] + (f"\n(+{extra} related kernel line(s))" if extra else "")
+                        notify("💀 OOM Detected", body, "critical")
+                    if cursor:
+                        state["journal_cursor"] = cursor
+
+        if ssh_enabled:
+            with probe_context("journal"):
                 ssh_window = state.get("ssh_window")
                 if not isinstance(ssh_window, dict):
                     ssh_window = new_ssh_window(now)
                     state["ssh_window"] = ssh_window
-                oom_lines: list[str] = []
-                for entry in entries:
-                    message = entry_message(entry)
-                    if not message:
-                        continue
-                    if entry.get("_TRANSPORT") == "kernel":
-                        if oom_enabled and is_oom_event(message):
-                            oom_lines.append(message)
-                    elif ssh_enabled and is_sshd_entry(entry) and is_ssh_failed_attempt_line(message):
-                        source = ssh_source_ip(message)
-                        if source:
-                            record_ssh_failure(ssh_window, source)
-                if oom_lines:
-                    # One OOM event emits multiple kernel lines; send a single alert per cycle.
-                    primary = next((line for line in oom_lines if "killed process" in line.lower()), oom_lines[0])
-                    extra = len(oom_lines) - 1
-                    body = primary[:500] + (f"\n(+{extra} related kernel line(s))" if extra else "")
-                    notify("💀 OOM Detected", body, "critical")
-                if cursor:
-                    state["journal_cursor"] = cursor
-
-        if ssh_enabled:
-            ssh_window = state.get("ssh_window")
-            if not isinstance(ssh_window, dict):
-                ssh_window = new_ssh_window(now)
-                state["ssh_window"] = ssh_window
-            if now - float(ssh_window.get("started", now)) >= window_seconds:
-                total = int(ssh_window.get("total", 0))
-                if total > 0:
-                    sources_map = ssh_window.get("sources") if isinstance(ssh_window.get("sources"), dict) else {}
-                    top = Counter(sources_map).most_common(SSH_TOP_SOURCES)
-                    top_text = "\n".join(f"{idx}. {ip} → {count}" for idx, (ip, count) in enumerate(top, start=1))
-                    notify("🔐 SSH Failure Report", f"Total failures: {total}\n\nTop sources:\n{top_text}", "warning")
-                state["ssh_window"] = new_ssh_window(now)
+                if now - float(ssh_window.get("started", now)) >= window_seconds:
+                    total = int(ssh_window.get("total", 0))
+                    if total > 0:
+                        sources_map = ssh_window.get("sources") if isinstance(ssh_window.get("sources"), dict) else {}
+                        top = Counter(sources_map).most_common(SSH_TOP_SOURCES)
+                        top_text = "\n".join(f"{idx}. {ip} → {count}" for idx, (ip, count) in enumerate(top, start=1))
+                        # Older windows also omitted sources after the cap; infer
+                        # their omitted attempt count from the exact total.
+                        untracked = max(
+                            int(ssh_window.get("untracked_attempts", 0)),
+                            total - sum(int(count) for count in sources_map.values()),
+                        )
+                        label = "Top tracked sources (partial)" if untracked else "Top sources"
+                        note = (
+                            f"\n\nSource tracking was capped at {SSH_MAX_TRACKED_SOURCES} IPs; "
+                            f"{untracked} attempts are included in the total but omitted from source rankings. "
+                            "The largest source may be absent."
+                            if untracked else ""
+                        )
+                        notify("🔐 SSH Failure Report", f"Total failures: {total}\n\n{label}:\n{top_text}{note}", "warning")
+                    state["ssh_window"] = new_ssh_window(now)
 
         # Systemd failed service units, debounced via the incident tracker so a
         # flapping unit does not spam alert/resolved pairs.
         if features.get("systemd_services", True):
-            current = None
             with probe_context("systemd"):
                 current = systemd_failed_units()
-            if current is None:
-                result = False
-                failed_probes.add("systemd")
-            else:
+                if current is None:
+                    raise AgentError("failed to read systemd units")
                 raw_prev = state.get("failed_systemd_services")
                 previous = set(raw_prev) if isinstance(raw_prev, (set, list)) else set()
                 update_systemd_incidents(current, previous, tracker, now, notify)
@@ -3494,13 +3759,10 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
         # granted a post-boot grace period so a normal boot never emits a
         # "not synchronized" + "restored" pair while timesyncd converges.
         if features.get("time_sync", True):
-            ntp_synchronized = None
             with probe_context("time_sync"):
                 ntp_synchronized = timedatectl_ntp_state()
-            if ntp_synchronized is None:
-                result = False
-                failed_probes.add("time_sync")
-            else:
+                if ntp_synchronized is None:
+                    raise AgentError("failed to read NTP synchronization state")
                 within_boot_grace = uptime_seconds() < NTP_BOOT_GRACE_SECONDS
                 if not within_boot_grace:
                     event = tracker.observe("ntp", not ntp_synchronized, now=now)
@@ -3516,36 +3778,55 @@ def _run_cycle(cfg: dict[str, Any]) -> bool:
             with probe_context("ports"):
                 udp_min = int(monitoring.get("udp_ephemeral_port_min", 0))
                 current_ports = get_listening_ports(configured_ephemeral_min=udp_min)
+                if current_ports is not None:
+                    ignore_patterns = parse_ignore_patterns(monitoring.get("port_ignore_patterns", ""))
+                    current_ports = filter_ignored_ports(normalize_port_keys(current_ports), ignore_patterns)
+                    previous_ports = state.get("ports")
+                    if previous_ports is not None:
+                        if not isinstance(previous_ports, (set, list, tuple)):
+                            raise ValueError("invalid persisted listening-port baseline")
+                        previous_ports = filter_ignored_ports(normalize_port_keys(previous_ports), ignore_patterns)
+                        if state.get("port_key_version") != PORT_KEY_VERSION:
+                            # Legacy wildcard keys cannot reveal their family.
+                            # Compare once without it, then retain the new full
+                            # baseline so subsequent family changes are visible.
+                            compared_current = _legacy_port_keys(current_ports)
+                            compared_previous = _legacy_port_keys(previous_ports)
+                        else:
+                            compared_current = current_ports
+                            compared_previous = previous_ports
+                        if compared_current != compared_previous:
+                            added = sorted(compared_current - compared_previous)
+                            removed = sorted(compared_previous - compared_current)
+                            notify(
+                                "🔌 Listening Port Change",
+                                "Added:\n" + ("\n".join(added) if added else "none")
+                                + "\n\nRemoved:\n" + ("\n".join(removed) if removed else "none"),
+                                "warning",
+                            )
+                    state["ports"] = current_ports
+                    state["port_key_version"] = PORT_KEY_VERSION
             if current_ports is None:
                 result = False
                 failed_probes.add("ports")
-            else:
-                current_ports = filter_ignored_ports(
-                    normalize_port_keys(current_ports),
-                    parse_ignore_patterns(monitoring.get("port_ignore_patterns", "")),
-                )
-                previous_ports = state.get("ports")
-                if previous_ports is not None and current_ports != set(previous_ports):
-                    added = sorted(current_ports - set(previous_ports))
-                    removed = sorted(set(previous_ports) - current_ports)
-                    notify(
-                        "🔌 Listening Port Change",
-                        "Added:\n" + ("\n".join(added) if added else "none")
-                        + "\n\nRemoved:\n" + ("\n".join(removed) if removed else "none"),
-                        "warning",
-                    )
-                state["ports"] = current_ports
 
         # One failed probe must eventually surface: after `blind_after`
         # consecutive failures, enqueue a single "blind" alert (and one
         # "recovered" alert when it starts working again).
-        for probe_name in ("cpu", "memory", "filesystem", "network", "journal", "systemd", "time_sync", "ports"):
+        for probe_name in sorted(executed_probes):
             record_probe_result(state, probe_name, probe_name not in failed_probes, notify, blind_after)
+        # Disabled checks are unknown, so preserve an outstanding blindness
+        # incident until a real success; reset only its consecutive-failure count.
+        previous_failures = state.get("probe_failures")
+        if isinstance(previous_failures, dict):
+            for probe_name in previous_failures.keys() - executed_probes:
+                previous_failures[probe_name] = 0
     finally:
         # Persist no matter what happened above: dropping the cycle's window
         # aggregation, journal cursor, or outbox updates would poison every
         # future cycle.
         state["last_cycle_time"] = now
+        tracker.skip_unobserved()
         state["resource_incidents"] = tracker.dump()
         try:
             flush_outbox(state, sender.deliver, now=now, save=lambda: save_state(state))
@@ -3606,9 +3887,10 @@ def run_forever(cfg: dict[str, Any]) -> int:
         started = time.monotonic()
         if CONFIG_PATH.exists():
             try:
-                cfg = load_config(CONFIG_PATH)  # Re-read every cycle so edits apply without a restart
-                configure_logging_from_config(cfg)
-            except (OSError, ValueError, configparser.Error) as exc:
+                reloaded = load_config(CONFIG_PATH, required=True)
+                configure_logging_from_config(reloaded)
+                cfg = reloaded
+            except (OSError, ValueError, AgentError, configparser.Error) as exc:
                 LOGGER.error("invalid configuration, keeping previous settings: %s", exc)
         try:
             healthy = run_agent_once(cfg)
@@ -3802,8 +4084,8 @@ def run_selftest() -> int:
     )
     _expect(
         normalize_port_keys({"tcp 0.0.0.0:22", "tcp [::]:443", "udp 1.2.3.4:53"})
-        == {"tcp *:22", "tcp *:443", "udp 1.2.3.4:53"},
-        "ports: legacy state keys are re-normalized for comparison",
+        == {"tcp *:22", "tcp6 *:443", "udp 1.2.3.4:53"},
+        "ports: normalization preserves the known address family",
     )
     _expect(
         filter_ignored_ports({"tcp *:22", "tcp 0.0.0.0:5432"}, ["tcp *:5432"]) == {"tcp *:22"},
@@ -4211,7 +4493,7 @@ def main() -> int:
         return 2
 
     try:
-        cfg = load_config(CONFIG_PATH)
+        cfg = load_config(CONFIG_PATH, required=True)
     except (OSError, ValueError, configparser.Error) as exc:
         raise AgentError(f"invalid configuration: {exc}") from exc
 
