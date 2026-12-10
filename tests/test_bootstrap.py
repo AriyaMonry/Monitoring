@@ -97,7 +97,12 @@ class BootstrapTests(unittest.TestCase):
                 assert args[0] == 'systemctl', args
                 commands.append(args)
                 if args[1] == 'is-enabled':
-                    return subprocess.CompletedProcess(args, 4, 'not-found', '')
+                    return subprocess.CompletedProcess(
+                        args, 1, '',
+                        'Failed to get unit file state for auto-monitoring.service: No such file or directory',
+                    )
+                if args == ['systemctl', 'show', runtime.SERVICE_NAME, '--property=LoadState']:
+                    return subprocess.CompletedProcess(args, 0, 'LoadState=not-found', '')
                 if args[1] == 'is-active':
                     return subprocess.CompletedProcess(args, 0 if active else 3, 'active' if active else 'unknown', '')
                 if args[1] == 'restart':
@@ -192,6 +197,11 @@ class BootstrapTests(unittest.TestCase):
         self.assertTrue(result["active"])
         self.assertTrue(result["dependency_opt_in"])
         self.assertEqual(result["bootstrap"], "1")
+        self.assertIn(
+            ["systemctl", "show", "auto-monitoring.service", "--property=LoadState"],
+            result["commands"],
+        )
+        self.assertNotIn(["systemctl", "stop", "auto-monitoring.service"], result["commands"])
         self.assertEqual(result["path"], "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
         self.assertIn("--proto-redir\n=https", self.curl_args.read_text())
         self.assertEqual(list(self.downloads.iterdir()), [])

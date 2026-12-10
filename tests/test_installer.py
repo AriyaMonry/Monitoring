@@ -286,10 +286,18 @@ class InstallerTests(unittest.TestCase):
             self.failed = True
             return subprocess.CompletedProcess(args, 1, "", "injected failure")
         output = ""
+        error = ""
         code = 0
         if action == "is-enabled":
-            output = self.enabled
-            code = 0 if self.enabled.startswith("enabled") else 4 if self.enabled == "not-found" else 1
+            if self.enabled == "not-found":
+                code = 1
+                error = f"Failed to get unit file state for {runtime.SERVICE_NAME}: No such file or directory\n"
+            else:
+                output = self.enabled
+                code = 0 if self.enabled.startswith("enabled") else 1
+        elif action == "show":
+            self.assertEqual(args[2:], [runtime.SERVICE_NAME, "--property=LoadState"])
+            output = "LoadState=not-found\n" if self.enabled == "not-found" else "LoadState=loaded\n"
         elif action == "is-active":
             output = self.active
             code = 0 if self.active == "active" else 3
@@ -303,7 +311,7 @@ class InstallerTests(unittest.TestCase):
             self.active = "active"
             if self.start_hook:
                 self.start_hook()
-        return subprocess.CompletedProcess(args, code, output, "")
+        return subprocess.CompletedProcess(args, code, output, error)
 
     def existing_install(self, enabled="enabled", active="active"):
         self.enabled, self.active = enabled, active
@@ -389,6 +397,69 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(runtime.install(non_interactive=True, force=True), 0)
         self.assertEqual((self.install_root / "auto_monitoring" / "runtime.py").read_text(), "new package")
         self.assertEqual(self.active, "active")
+        self.assertIn(["show", runtime.SERVICE_NAME, "--property=LoadState"], self.commands)
+        self.assertNotIn(["stop", runtime.SERVICE_NAME], self.commands)
+
+    def test_explicit_missing_unit_responses_still_install_without_load_state_query(self):
+        command = self.command
+        for output in ("not-found\n", ""):
+            with self.subTest(output=output):
+                def commands(args, **kwargs):
+                    if args[1] == "is-enabled":
+                        self.commands.append(args[1:])
+                        return subprocess.CompletedProcess(args, 4, output, "")
+                    return command(args, **kwargs)
+
+                with mock.patch.object(runtime, "run_command", side_effect=commands):
+                    runtime._install_files(runtime.default_config(), True)
+                self.assertEqual(self.active, "active")
+                self.assertFalse(any(cmd[0] == "show" for cmd in self.commands))
+
+    def test_unconfirmed_enable_state_aborts_before_mutations(self):
+        self.existing_install()
+        command = self.command
+        results = (
+            (0, "LoadState=loaded\n", ""),
+            (0, "LoadState=masked\n", ""),
+            (0, "", ""),
+            (1, "", "Failed to connect to bus: Permission denied"),
+            (127, "", "command timed out"),
+            (1, "LoadState=not-found\n", "query failed"),
+        )
+        for code, output, error in results:
+            with self.subTest(code=code, output=output, error=error):
+                self.commands.clear()
+
+                def commands(args, **kwargs):
+                    if args[1] == "is-enabled":
+                        self.commands.append(args[1:])
+                        return subprocess.CompletedProcess(args, 1, "", "cannot read unit file state")
+                    if args[1] == "show":
+                        self.commands.append(args[1:])
+                        return subprocess.CompletedProcess(args, code, output, error)
+                    return command(args, **kwargs)
+
+                with mock.patch.object(runtime, "run_command", side_effect=commands), \
+                     mock.patch.object(runtime.tempfile, "mkdtemp") as staging:
+                    with self.assertRaisesRegex(runtime.AgentError, "cannot safely determine service enable state"):
+                        runtime._install_files(runtime.default_config(), True)
+                self.assertIn(["show", runtime.SERVICE_NAME, "--property=LoadState"], self.commands)
+                self.assertFalse(any(cmd[0] in {"stop", "disable", "enable", "restart", "start"} for cmd in self.commands))
+                staging.assert_not_called()
+                self.user.assert_not_called()
+                self.assert_restored()
+
+    def test_enable_query_execution_failures_abort_before_mutations(self):
+        for code in (1, 127):
+            with self.subTest(code=code), mock.patch.object(
+                runtime, "run_command", return_value=subprocess.CompletedProcess([], code, "", "Failed to connect to bus")
+            ) as command:
+                with self.assertRaisesRegex(runtime.AgentError, "cannot safely determine service enable state"):
+                    runtime._install_files(runtime.default_config(), True)
+                if code == 127:
+                    command.assert_called_once()
+        self.user.assert_not_called()
+        self.assertFalse(self.install_root.exists())
 
     def test_unattended_output_has_ordered_stages_and_no_questionnaire(self):
         def prerequisites(*args, **kwargs):
@@ -546,6 +617,10 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse(self.etc.exists())
         self.assertEqual((self.install_root / "unrelated").read_text(), "keep")
         self.assertEqual((self.state / "unrelated").read_text(), "keep")
+        self.assertIn(["show", runtime.SERVICE_NAME, "--property=LoadState"], self.commands)
+        self.assertNotIn(["start", runtime.SERVICE_NAME], self.commands)
+        self.assertNotIn(["enable", "--runtime", runtime.SERVICE_NAME], self.commands)
+        self.assertEqual(sum(cmd[0] == "enable" for cmd in self.commands), 1)
 
     def test_failed_health_check_restores_state_written_by_new_daemon(self):
         self.existing_install()

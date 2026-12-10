@@ -3172,6 +3172,15 @@ def _install_files(cfg: dict[str, Any], force: bool, ui: TerminalUI | None = Non
 
     enabled = run_command(["systemctl", "is-enabled", SERVICE_NAME], timeout=12)
     previous_enabled = enabled.stdout.strip()
+    if enabled.returncode == 1 and not previous_enabled:
+        # Some systemd versions report missing units only on stderr with exit 1,
+        # the same code used for real query failures. Confirm absence via the
+        # manager's load state before allowing a fresh installation.
+        load_state = run_command(
+            ["systemctl", "show", SERVICE_NAME, "--property=LoadState"], timeout=12
+        )
+        if load_state.returncode == 0 and load_state.stdout.strip() == "LoadState=not-found":
+            previous_enabled = "not-found"
     if previous_enabled not in {"enabled", "enabled-runtime", "disabled", "static", "indirect", "not-found"}:
         if enabled.returncode == 4 and not previous_enabled:
             previous_enabled = "not-found"

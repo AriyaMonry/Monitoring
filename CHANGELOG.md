@@ -14,6 +14,8 @@ All notable changes to Auto-Monitoring are documented here. The format follows
   safeguards in the README.
 
 ### Fixed
+- Allow first-time installation when `systemctl is-enabled` reports a missing
+  service only on stderr; confirm `LoadState=not-found` before changing files.
 - Repair code ownership and permissions independently of the bootstrap's
   `umask 077`, including fresh installations and restrictive source modes.
 - Preserve Python 3.8 compatibility in failed-service incident handling.
