@@ -8,6 +8,7 @@ import os
 import sys
 
 from . import runtime
+from .terminal import TerminalUI
 
 
 def _parser(description: str, commands: tuple[str, ...]) -> argparse.ArgumentParser:
@@ -90,9 +91,12 @@ def installer_main(argv: list[str] | None = None) -> int:
                 force=args.force,
             )
         return runtime.uninstall()
-    except (runtime.AgentError, ValueError) as exc:
+    except KeyboardInterrupt:
+        TerminalUI(sys.stderr).warning("Installation cancelled.")
+        return 130
+    except (runtime.AgentError, ValueError, OSError, configparser.Error) as exc:
         runtime.LOGGER.error("installation command failed: %s", exc)
-        print(f"ERROR: {exc}", file=sys.stderr)
+        TerminalUI(sys.stderr).error(str(exc))
         return 2
 
 

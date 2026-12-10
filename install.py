@@ -3,6 +3,7 @@
 
 from auto_monitoring.cli import installer_main
 from auto_monitoring.runtime import AgentError, LOGGER
+from auto_monitoring.terminal import TerminalUI
 import sys
 
 
@@ -11,7 +12,8 @@ if __name__ == "__main__":
         raise SystemExit(installer_main())
     except AgentError as exc:
         LOGGER.error("installation command failed: %s", exc)
-        print(f"ERROR: {exc}", file=sys.stderr)
+        TerminalUI(sys.stderr).error(str(exc))
         raise SystemExit(2)
     except KeyboardInterrupt:
-        raise SystemExit(0)
+        TerminalUI(sys.stderr).warning("Installation cancelled.")
+        raise SystemExit(130)

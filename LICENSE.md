@@ -25,13 +25,11 @@
 | ℹ️ **Conditions** | Keep the original license and copyright notice in every copy or substantial portion |
 | ❌ **Limitations** | No liability · No warranty — the software is provided "as is" |
 
-## 🌐 خلاصه به فارسی
+## 🌐 Usage Summary
 
-> این بخش فقط برای راحتی خواندن است و **متن قانونی انگلیسی پایین سند، مرجع اصلی است.**
-
-می‌توانید این نرم‌افزار را آزادانه — حتی برای مقاصد تجاری — استفاده، ویرایش، و توزیع کنید.
-تنها شرط، حفظ خط حقوقی (Copyright) و متن همین مجوز در تمام نسخه‌هاست.
-این نرم‌افزار «همان‌گونه که هست» عرضه می‌شود: بدون هیچ‌گونه ضمانتی و بدون مسئولیت نگارندگان در برابر خسارت‌های احتمالی.
+You may use, modify, and distribute this software, including for commercial purposes.
+Include the copyright notice and permission notice in all copies or substantial portions of the software.
+The software is provided "as is," without warranty, and the authors and copyright holders accept no liability under the terms below.
 
 ---
 

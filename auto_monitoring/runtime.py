@@ -62,6 +62,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, Sequence
 
+if __package__:
+    from .terminal import TerminalUI
+else:
+    # Preserve the standalone runtime.py command-line entrypoint.
+    from terminal import TerminalUI
+
 # --------------------------------------------------------------------------
 # Global paths and constants
 # --------------------------------------------------------------------------
@@ -2859,6 +2865,24 @@ WantedBy=multi-user.target
 """
 
 
+INSTALL_FEATURE_LABELS = {
+    "cpu": "CPU usage",
+    "load": "Load average",
+    "ram": "RAM usage",
+    "swap": "Swap usage",
+    "disk": "Disk space",
+    "inode": "Inode usage",
+    "traffic": "Daily network traffic",
+    "network_errors": "Network errors and drops",
+    "ssh_failures": "SSH authentication failures",
+    "oom": "Out-of-memory events",
+    "systemd_services": "Failed systemd services",
+    "reboot": "Reboots",
+    "time_sync": "Time synchronization",
+    "listening_ports": "Listening port changes",
+}
+
+
 def print_feature_menu(cfg: dict[str, Any] | None = None) -> None:
     """Display available monitoring checks, marking which ones are enabled."""
     enabled = (cfg or {}).get("features", {})
@@ -2878,17 +2902,18 @@ def print_feature_menu(cfg: dict[str, Any] | None = None) -> None:
         ("time_sync", "Detects time synchronization problems."),
         ("listening_ports", "Detects unexpected listening-port changes."),
     ]
-    print("\nMonitoring features:\n")
+    ui = TerminalUI()
+    ui.section("Monitoring checks")
     for name, description in features:
         is_on = enabled.get(name, FEATURE_DEFAULTS.get(name, False))
-        marker = "✓" if is_on else " "
-        print(f"[{marker}] {name.replace('_', ' ').title()}\n    {description}\n")
+        marker = "on " if is_on else "off"
+        ui.note(f"[{marker}] {INSTALL_FEATURE_LABELS[name]:<28} {description}")
 
 
 def _safe_input(prompt: str) -> str:
     """Read a response; EOF cancels installation instead of accepting defaults."""
     try:
-        return input(prompt).strip()
+        return input(TerminalUI().prompt(prompt)).strip()
     except EOFError as exc:
         raise AgentError("installation aborted: end of input") from exc
 
@@ -2896,7 +2921,7 @@ def _safe_input(prompt: str) -> str:
 def _safe_getpass(prompt: str) -> str:
     """Cancel configuration cleanly when secret input reaches EOF."""
     try:
-        return getpass.getpass(prompt).strip()
+        return getpass.getpass(TerminalUI(sys.stderr).prompt(prompt)).strip()
     except EOFError as exc:
         raise AgentError("installation aborted: end of input") from exc
 
@@ -2904,13 +2929,14 @@ def _safe_getpass(prompt: str) -> str:
 def _prompt_bool(prompt_label: str, default: bool) -> bool:
     """Prompt for a boolean, preserving the default only on empty input."""
     while True:
-        raw = _safe_input(f"{prompt_label} [{str(default).lower()}] ")
+        choices = "Y/n" if default else "y/N"
+        raw = _safe_input(f"{prompt_label} [{choices}]: ")
         if not raw:
             return default
         try:
             return _parse_bool("input", prompt_label, raw)
         except ValueError:
-            print("  Please answer yes/no (or 1/0, on/off).")
+            TerminalUI().warning("Enter yes or no (also accepts true/false, 1/0, on/off).")
 
 
 def _prompt_text(
@@ -2930,13 +2956,13 @@ def _prompt_text(
         raw = _safe_getpass(prompt) if secret else _safe_input(prompt)
         value = "" if allow_clear and raw == "-" else raw or default
         if required and not value:
-            print(f"  {prompt_label} is required.")
+            TerminalUI().warning(f"{prompt_label} is required.")
             continue
         try:
             if validator is not None:
                 validator(value)
         except ValueError as exc:
-            print(f"  {exc}")
+            TerminalUI().warning(str(exc))
             continue
         return value
 
@@ -2944,7 +2970,7 @@ def _prompt_text(
 def _prompt_int_in_range(prompt_label: str, default: int, low: int, high: int | None) -> int:
     """Prompt for an integer within bounds; None leaves the upper bound open."""
     while True:
-        raw = _safe_input(f"{prompt_label} [{default}] ")
+        raw = _safe_input(f"{prompt_label} [{default}]: ")
         if not raw:
             return default
         try:
@@ -2954,21 +2980,25 @@ def _prompt_int_in_range(prompt_label: str, default: int, low: int, high: int | 
         except ValueError:
             pass
         bounds = f"between {low} and {high}" if high is not None else f"at least {low}"
-        print(f"  Please enter an integer {bounds}.")
+        TerminalUI().warning(f"Enter an integer {bounds}.")
 
 
 def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[str, Any]:
     """Interactively prompt for configuration values, preserving existing defaults."""
     cfg = merge_config(default_config(), existing)
-    print("\nPress Enter to keep the displayed/default value or a configured secret.")
-    print("For optional text values, enter '-' to clear the saved value.\n")
+    ui = TerminalUI()
+    ui.note("Press Enter to keep the current value; secrets stay hidden.")
+    ui.note("For optional values, enter '-' to clear the saved value.")
+    ui.section("Monitoring checks")
+    ui.note("Enable the checks you want to run on this host.")
 
     for feature_name, enabled in list(cfg["features"].items()):
-        cfg["features"][feature_name] = _prompt_bool(f"Enable {feature_name}?", enabled)
+        cfg["features"][feature_name] = _prompt_bool(f"Enable {INSTALL_FEATURE_LABELS[feature_name]}?", enabled)
 
+    ui.section("Resource thresholds")
     for item in ("cpu", "ram", "swap", "disk", "inode"):
         cfg["thresholds"][item] = _prompt_int_in_range(
-            f"{item.title()} threshold %", int(cfg["thresholds"][item]), 1, 100
+            f"{item.upper() if item in {'cpu', 'ram'} else item.title()} threshold %", int(cfg["thresholds"][item]), 1, 100
         )
 
     if cfg["features"].get("load", False):
@@ -2983,6 +3013,7 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
         "Traffic daily limit in GB", int(cfg["thresholds"]["traffic_gb_daily"]), 1, 1_000_000
     )
 
+    ui.section("Sampling and noise control")
     for key, label in (
         ("check_interval_seconds", "Check interval seconds"),
         ("persistence_samples", "Persistence samples"),
@@ -2994,6 +3025,7 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
         low, high = MONITORING_RANGES[key]
         cfg["monitoring"][key] = _prompt_int_in_range(label, int(cfg["monitoring"][key]), low, high)
 
+    ui.section("Network filters")
     cfg["monitoring"]["traffic_physical_only"] = _prompt_bool(
         "Count traffic on physical interfaces only?", cfg["monitoring"]["traffic_physical_only"]
     )
@@ -3003,6 +3035,7 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
     ):
         cfg["monitoring"][key] = _prompt_text(label, cfg["monitoring"][key], allow_clear=True)
 
+    ui.section("Logging")
     current_level = cfg["logging"]["level"]
     while True:
         raw_level = _safe_input(f"Log level [DEBUG|INFO|WARNING|ERROR|CRITICAL] [{current_level}] ").upper()
@@ -3010,8 +3043,10 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
         if chosen_level in VALID_LOG_LEVELS:
             cfg["logging"]["level"] = chosen_level
             break
-        print(f"  Please choose one of: {', '.join(sorted(VALID_LOG_LEVELS))}.")
+        ui.warning(f"Choose one of: {', '.join(sorted(VALID_LOG_LEVELS))}.")
 
+    ui.section("Alert delivery")
+    ui.note("telegram / webhook: remote notifications; stdout: service journal only.")
     current_backend = cfg["alerts"]["backend"]
     while True:
         raw_backend = _safe_input(f"Alert backend [stdout|telegram|webhook] [{current_backend}] ").lower()
@@ -3019,7 +3054,7 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
         if chosen in {"stdout", "telegram", "webhook"}:
             cfg["alerts"]["backend"] = chosen
             break
-        print("  Please choose one of: stdout, telegram, webhook.")
+        ui.warning("Choose one of: stdout, telegram, webhook.")
 
     if cfg["alerts"]["backend"] == "telegram":
         cfg["alerts"]["telegram_bot_token"] = _prompt_text(
@@ -3040,7 +3075,7 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
                 _validate_webhook_url(cfg["alerts"]["webhook_url"], cfg["alerts"]["webhook_bearer_token"])
                 break
             except ValueError as exc:
-                print(f"  {exc}; update the URL to HTTPS or enter '-' to clear the bearer token.")
+                ui.warning(f"{exc}; update the URL to HTTPS or enter '-' to clear the bearer token.")
 
     validate_config(cfg)
     return cfg
@@ -3116,7 +3151,7 @@ def _harden_code_tree(path: Path) -> None:
             _harden_code_path(Path(directory) / name, 0o644)
 
 
-def _install_files(cfg: dict[str, Any], force: bool) -> None:
+def _install_files(cfg: dict[str, Any], force: bool, ui: TerminalUI | None = None) -> None:
     """Stage an upgrade, retaining recovery files until service verification succeeds.
 
     Package-manager transactions and account/group changes are deliberately not
@@ -3241,6 +3276,9 @@ def _install_files(cfg: dict[str, Any], force: bool) -> None:
         service_touched = True
         _installer_systemctl("daemon-reload")
         _installer_systemctl("enable", SERVICE_NAME)
+        if ui is not None:
+            ui.success("Service files installed and enabled at boot.")
+            ui.stage(5, "Testing alert delivery")
 
         # Test before starting new code: a rejected backend must not migrate
         # state or start a daemon that will immediately be rolled back.
@@ -3251,13 +3289,23 @@ def _install_files(cfg: dict[str, Any], force: bool) -> None:
             if not delivered:
                 if not force:
                     raise AgentError("post-installation test alert could not be delivered")
-                print("WARNING: test alert delivery failed; continuing because --force was supplied.", file=sys.stderr)
+                TerminalUI(sys.stderr).warning("Test alert delivery failed; continuing because --force was supplied.")
+            elif ui is not None:
+                ui.success("Test alert delivered.")
+        elif ui is not None:
+            ui.note("Remote test skipped: stdout writes alerts to the service journal.")
+        if ui is not None:
+            ui.stage(6, "Starting service")
         _installer_systemctl("restart", SERVICE_NAME)
         check = run_command(["systemctl", "is-active", SERVICE_NAME], timeout=12)
         if check.returncode != 0 or check.stdout.strip() != "active":
             raise AgentError(f"service is not active after installation: {(check.stdout or check.stderr).strip()}")
+        if ui is not None:
+            ui.success(f"{SERVICE_NAME} is active.")
     except BaseException as original:
-        print("installation failed; restoring previous installation (package/account changes may remain)...", file=sys.stderr)
+        TerminalUI(sys.stderr).warning(
+            "Installation did not complete. Restoring the previous installation; package and account changes may remain."
+        )
         try:
             if service_touched:
                 # Never restore old code while new code could still be running.
@@ -3304,38 +3352,59 @@ def _install_files(cfg: dict[str, Any], force: bool) -> None:
 
 def install(non_interactive: bool = False, auto_install_deps: bool = False, force: bool = False) -> int:
     """Validate consent/configuration before installing dependencies or changing files."""
+    ui = TerminalUI()
+    ui.banner(AGENT_VERSION)
+    ui.stage(1, "Checking system")
     if os.geteuid() != 0:
         raise AgentError("install requires root privileges; run with sudo")
     _check_python_version()
     if not _systemd_running():
         raise AgentError("systemd is not running on this host (is PID 1 systemd?); installation aborted")
+    ui.success(f"Python {sys.version.split()[0]} and systemd are available.")
 
     # Resolve the final configuration before checking or installing packages.
-    print_feature_menu()
+    ui.stage(2, "Configuration")
     if CONFIG_PATH.exists():
         existing_cfg = load_config(CONFIG_PATH)
-        print(f"Existing config found at {CONFIG_PATH}")
+        ui.note(f"Saved configuration: {CONFIG_PATH}")
         if non_interactive:
+            ui.note("Unattended installation; reusing saved settings.")
             cfg = existing_cfg
         else:
             edit = _prompt_bool("Change saved configuration? (Enter keeps existing settings)", False)
             cfg = prompt_for_install_config(existing_cfg) if edit else existing_cfg
     else:
+        if non_interactive:
+            ui.note("Unattended installation; using default settings.")
         cfg = default_config() if non_interactive else prompt_for_install_config()
     validate_config(cfg)
     configure_logging_from_config(cfg)
 
     if str(cfg["alerts"].get("backend", "stdout")).strip().lower() == "stdout" and not force:
-        print("WARNING: stdout alerts are visible only in the service journal; no remote notifications are sent.")
+        ui.warning("The stdout backend writes to the service journal. Remote notifications are disabled.")
         if non_interactive or not _ask_continue():
             raise AgentError("installation aborted: configure an alert backend (telegram/webhook) or pass --force")
 
+    enabled_count = sum(bool(value) for value in cfg["features"].values())
+    ui.success(f"Configuration valid: {enabled_count} checks enabled; backend: {cfg['alerts']['backend']}.")
+    ui.stage(3, "Checking dependencies")
+    ui.note("Missing packages may be installed." if auto_install_deps else "Package installation is disabled.")
     ok, detail = ensure_dependencies(cfg, auto_install=auto_install_deps, for_install=True)
     if not ok:
         raise AgentError(detail)
-    _install_files(cfg, force)
-    print(f"Configuration installed at {CONFIG_PATH}")
-    print(f"Service installed as {SERVICE_NAME}")
+    ui.success("Required system tools are available.")
+    ui.stage(4, "Installing service files")
+    _install_files(cfg, force, ui=ui)
+    ui.section("Installation complete")
+    ui.detail("Service", SERVICE_NAME)
+    ui.detail("Configuration", CONFIG_PATH)
+    ui.detail("Alerts", cfg["alerts"]["backend"])
+    ui.detail("Checks", f"{enabled_count} enabled")
+    ui.section("Useful commands")
+    ui.detail("Status", f"systemctl status {NAME}")
+    ui.detail("Logs", f"journalctl -u {NAME} -f")
+    ui.detail("Restart", f"sudo systemctl restart {NAME}")
+    ui.write()
     return 0
 
 
@@ -3348,6 +3417,9 @@ def _ask_continue() -> bool:
 
 def uninstall() -> int:
     """Best-effort removal of the service unit; keeps config and state for review."""
+    ui = TerminalUI()
+    ui.banner(AGENT_VERSION)
+    ui.section("Remove service")
     if os.geteuid() != 0:
         raise AgentError("uninstall requires root privileges; run with sudo")
     stop = run_command(["systemctl", "disable", "--now", SERVICE_NAME], timeout=30)
@@ -3363,9 +3435,10 @@ def uninstall() -> int:
         raise AgentError(f"daemon-reload failed: {reload_result.stderr.strip()}")
     if INSTALL_ROOT.exists():
         shutil.rmtree(INSTALL_ROOT, ignore_errors=True)
-    print(f"Service {SERVICE_NAME} removed.")
-    print(f"Kept for review: {CONFIG_PATH} (root-owned), {STATE_DIR} (service-owned), user '{NAME}'.")
-    print("Remove them manually if they are no longer needed.")
+    ui.success(f"Service {SERVICE_NAME} removed.")
+    ui.note(f"Retained configuration: {CONFIG_PATH} (root-owned)")
+    ui.note(f"Retained state: {STATE_DIR} (service-owned); service account: {NAME}")
+    ui.note("Remove these manually when they are no longer needed.")
     return 0
 
 
@@ -4488,8 +4561,11 @@ def main() -> int:
             )
         if args.command == "uninstall":
             return uninstall()
-    except (AgentError, ValueError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    except KeyboardInterrupt:
+        TerminalUI(sys.stderr).warning("Installation cancelled.")
+        return 130
+    except (AgentError, ValueError, OSError, configparser.Error) as exc:
+        TerminalUI(sys.stderr).error(str(exc))
         return 2
 
     try:

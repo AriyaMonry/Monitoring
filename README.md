@@ -45,6 +45,12 @@ Keep the terminal open: choose your checks, thresholds, and Telegram or Webhook 
 sudo python3 install.py install
 ```
 
+The terminal installer uses English throughout, with numbered progress stages,
+grouped configuration prompts, and a final service summary with useful commands.
+Color is enabled on supported interactive terminals; set `NO_COLOR=1` or
+`TERM=dumb` for plain text. Redirected output is also plain text. The interface
+uses only Bash and the Python standard library, with no terminal UI packages.
+
 **See it running:**
 
 ```bash

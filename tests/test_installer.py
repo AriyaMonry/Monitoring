@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
-from auto_monitoring import runtime
+from auto_monitoring import cli, runtime
 
 
 class DistributionDetectionTests(unittest.TestCase):
@@ -270,8 +270,8 @@ class InstallerTests(unittest.TestCase):
         self.stack.enter_context(mock.patch.object(runtime, "run_command", side_effect=self.command))
         self.sender = self.stack.enter_context(mock.patch.object(runtime, "AlertSender"))
         self.sender.return_value.deliver.return_value = True
-        self.stack.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
-        self.stack.enter_context(mock.patch("sys.stderr", new_callable=io.StringIO))
+        self.output = self.stack.enter_context(mock.patch("sys.stdout", new_callable=io.StringIO))
+        self.errors = self.stack.enter_context(mock.patch("sys.stderr", new_callable=io.StringIO))
 
     def redirect_path(self, value, *args):
         if value == "/etc/systemd/system":
@@ -389,6 +389,58 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(runtime.install(non_interactive=True, force=True), 0)
         self.assertEqual((self.install_root / "auto_monitoring" / "runtime.py").read_text(), "new package")
         self.assertEqual(self.active, "active")
+
+    def test_unattended_output_has_ordered_stages_and_no_questionnaire(self):
+        def prerequisites(*args, **kwargs):
+            output = self.output.getvalue()
+            self.assertIn("[3/6] Checking dependencies", output)
+            self.assertNotIn("[4/6]", output)
+            self.user.assert_not_called()
+            return True, "ready"
+
+        with mock.patch.dict(os.environ, {"AUTO_MONITORING_BOOTSTRAP": ""}), \
+             mock.patch.object(runtime, "ensure_dependencies", side_effect=prerequisites), \
+             mock.patch.object(runtime, "prompt_for_install_config", side_effect=AssertionError("questionnaire shown")), \
+             mock.patch("builtins.input", side_effect=AssertionError("prompted")):
+            self.assertEqual(runtime.install(non_interactive=True, force=True), 0)
+
+        output = self.output.getvalue()
+        offsets = [output.index(f"[{number}/6]") for number in range(1, 7)]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertNotIn("Monitoring checks", output)
+        self.assertIn("Remote test skipped", output)
+        self.assertIn("Installation complete", output)
+        self.assertIn(f"systemctl status {runtime.NAME}", output)
+        self.assertIn(f"journalctl -u {runtime.NAME} -f", output)
+        self.assertNotIn("\033", output)
+
+    def test_completion_summary_omits_secrets_and_webhook_endpoint(self):
+        cfg = runtime.default_config()
+        cfg["alerts"].update(
+            backend="webhook", webhook_url="https://example.invalid/private-endpoint?key=private-key",
+            webhook_bearer_token="private-bearer-token", telegram_bot_token="unused-telegram-token",
+        )
+        runtime.write_config(cfg, self.config)
+        self.dependency_gate()
+        self.assertEqual(runtime.install(non_interactive=True), 0)
+
+        output = self.output.getvalue() + self.errors.getvalue()
+        self.assertIn("Installation complete", output)
+        self.assertIn("webhook", output)
+        self.assertIn(str(self.config), output)
+        self.assertIn(runtime.SERVICE_NAME, output)
+        for private in ("private-endpoint", "private-key", "private-bearer-token", "unused-telegram-token"):
+            self.assertNotIn(private, output)
+
+    def test_failed_install_does_not_report_completion_or_active_service(self):
+        self.dependency_gate()
+        self.failure = "restart"
+        with self.assertRaises(runtime.AgentError):
+            runtime.install(non_interactive=True, force=True)
+
+        self.assertNotIn("Installation complete", self.output.getvalue())
+        self.assertNotIn(f"{runtime.SERVICE_NAME} is active.", self.output.getvalue())
+        self.assertIn("Restoring the previous installation", self.errors.getvalue())
 
     def test_selected_configuration_reaches_dependency_check(self):
         cfg = runtime.default_config()
@@ -564,6 +616,7 @@ class InstallerTests(unittest.TestCase):
     def test_interactive_install_then_rerun_reuses_saved_values(self):
         deps = self.dependency_gate()
         def configure(prompt):
+            prompt = prompt.lstrip()
             if prompt.startswith("Alert backend"):
                 return "webhook"
             if prompt.startswith("Webhook URL"):
@@ -593,9 +646,10 @@ class InstallerTests(unittest.TestCase):
         choices = iter(["maybe", "yes"])
         thresholds = iter(["invalid", "93"])
         def configure(prompt):
+            prompt = prompt.lstrip()
             if prompt.startswith("Change saved configuration?"):
                 return next(choices)
-            if prompt.startswith("Cpu threshold"):
+            if prompt.startswith("CPU threshold"):
                 return next(thresholds)
             return ""
         with mock.patch("builtins.input", side_effect=configure), \
@@ -867,6 +921,7 @@ class ConfigPromptTests(unittest.TestCase):
         self.prompts = []
         def answer(prompt):
             self.prompts.append(prompt)
+            prompt = prompt.lstrip()
             for label, values in answers.items():
                 if prompt.startswith(label):
                     return next(values)
@@ -880,10 +935,10 @@ class ConfigPromptTests(unittest.TestCase):
         return cfg
 
     def test_all_configuration_options_can_be_set_and_round_trip(self):
-        responses = {f"Enable {key}?": ["yes"] for key in runtime.FEATURE_DEFAULTS}
+        responses = {f"Enable {runtime.INSTALL_FEATURE_LABELS[key]}?": ["yes"] for key in runtime.FEATURE_DEFAULTS}
         responses.update({
-            "Cpu threshold": ["81"],
-            "Ram threshold": ["82"],
+            "CPU threshold": ["81"],
+            "RAM threshold": ["82"],
             "Swap threshold": ["83"],
             "Disk threshold": ["84"],
             "Inode threshold": ["85"],
@@ -946,7 +1001,7 @@ class ConfigPromptTests(unittest.TestCase):
 
     def test_invalid_values_retry_without_losing_other_answers(self):
         cfg = self.prompt(responses={
-            "Enable cpu?": ["maybe", "off"],
+            "Enable CPU usage?": ["maybe", "off"],
             "Swap activity": ["0", "not-a-number", "1200"],
             "Minimum network errors": ["-1", "1000000001", "0"],
             "Count traffic on physical": ["invalid", "yes"],
@@ -996,7 +1051,7 @@ class ConfigPromptTests(unittest.TestCase):
 
     def test_webhook_url_can_be_corrected_to_https_without_restarting_setup(self):
         cfg = self.prompt(responses={
-            "Cpu threshold": ["92"],
+            "CPU threshold": ["92"],
             "Alert backend": ["webhook"],
             "Webhook URL": ["http://example.invalid", "https://example.invalid"],
         }, secrets=["test-secret", ""])
@@ -1062,6 +1117,29 @@ class DependencyTests(unittest.TestCase):
              mock.patch.object(runtime, "_has_ca_certificates") as ca:
             self.assertTrue(runtime.ensure_dependencies(cfg, for_install=True)[0])
         ca.assert_not_called()
+
+
+class InstallerCliTests(unittest.TestCase):
+    def test_keyboard_interrupt_reports_cancellation_with_exit_130(self):
+        output = io.StringIO()
+        with mock.patch.object(runtime, "ensure_standard_path"), \
+             mock.patch.object(runtime, "install", side_effect=KeyboardInterrupt), \
+             contextlib.redirect_stderr(output):
+            status = cli.installer_main(["install"])
+        self.assertEqual(status, 130)
+        self.assertIn("Installation cancelled", output.getvalue())
+        self.assertNotIn("Traceback", output.getvalue())
+
+    def test_filesystem_failure_reports_error_without_traceback(self):
+        output = io.StringIO()
+        with mock.patch.object(runtime, "ensure_standard_path"), \
+             mock.patch.object(runtime, "install", side_effect=OSError("cannot write configuration")), \
+             mock.patch.object(runtime.LOGGER, "error"), \
+             contextlib.redirect_stderr(output):
+            status = cli.installer_main(["install"])
+        self.assertEqual(status, 2)
+        self.assertIn("cannot write configuration", output.getvalue())
+        self.assertNotIn("Traceback", output.getvalue())
 
 
 if __name__ == "__main__":
