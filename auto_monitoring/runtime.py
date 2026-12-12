@@ -2927,16 +2927,42 @@ def _safe_getpass(prompt: str) -> str:
 
 
 def _prompt_bool(prompt_label: str, default: bool) -> bool:
-    """Prompt for a boolean, preserving the default only on empty input."""
-    while True:
-        choices = "Y/n" if default else "y/N"
-        raw = _safe_input(f"{prompt_label} [{choices}]: ")
-        if not raw:
-            return default
-        try:
-            return _parse_bool("input", prompt_label, raw)
-        except ValueError:
-            TerminalUI().warning("Enter yes or no (also accepts true/false, 1/0, on/off).")
+    """Choose a boolean without requiring users to type yes/no on a terminal."""
+    aliases = {value: "yes" for value in TRUE_STRINGS}
+    aliases.update({value: "no" for value in FALSE_STRINGS})
+    return _prompt_choice(
+        prompt_label, (("yes", "Yes"), ("no", "No")), "yes" if default else "no", aliases=aliases
+    ) == "yes"
+
+
+def _prompt_choice(
+    label: str, choices: Sequence[tuple[str, str]], default: str, *, aliases: dict[str, str] | None = None
+) -> str:
+    """Share cancellation behavior between native and plain-text selectors."""
+    try:
+        return TerminalUI().select(label, choices, default, input_fn=_safe_input, aliases=aliases)
+    except EOFError as exc:
+        raise AgentError("installation aborted: end of input") from exc
+
+
+def normalize_telegram_chat_id(value: str, destination: str) -> str:
+    """Expand bare supergroup IDs while retaining complete Telegram chat IDs.
+
+    Legacy basic groups have negative IDs without the supergroup -100 prefix;
+    an already signed ID is complete and must not be silently redirected.
+    """
+    value = value.strip()
+    if destination not in {"private", "group"}:
+        raise ValueError("Telegram destination must be private or group")
+    if not re.fullmatch(r"-?[0-9]+", value) or int(value) == 0:
+        raise ValueError("Telegram chat ID must be a non-zero numeric ID")
+    if destination == "private":
+        if value.startswith("-"):
+            raise ValueError("Private chat IDs must be positive; choose Group for a negative group ID")
+        return str(int(value))
+    if value.startswith("-"):
+        return str(int(value))
+    return f"-100{int(value)}"
 
 
 def _prompt_text(
@@ -3036,33 +3062,41 @@ def prompt_for_install_config(existing: dict[str, Any] | None = None) -> dict[st
         cfg["monitoring"][key] = _prompt_text(label, cfg["monitoring"][key], allow_clear=True)
 
     ui.section("Logging")
-    current_level = cfg["logging"]["level"]
-    while True:
-        raw_level = _safe_input(f"Log level [DEBUG|INFO|WARNING|ERROR|CRITICAL] [{current_level}] ").upper()
-        chosen_level = raw_level or current_level
-        if chosen_level in VALID_LOG_LEVELS:
-            cfg["logging"]["level"] = chosen_level
-            break
-        ui.warning(f"Choose one of: {', '.join(sorted(VALID_LOG_LEVELS))}.")
+    ui.note("Minimum severity to record. Review multiple levels later with 'monitor.py logs'.")
+    cfg["logging"]["level"] = _prompt_choice(
+        "Log level", tuple((level, level) for level in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")),
+        cfg["logging"]["level"],
+    )
 
     ui.section("Alert delivery")
     ui.note("telegram / webhook: remote notifications; stdout: service journal only.")
-    current_backend = cfg["alerts"]["backend"]
-    while True:
-        raw_backend = _safe_input(f"Alert backend [stdout|telegram|webhook] [{current_backend}] ").lower()
-        chosen = raw_backend or current_backend
-        if chosen in {"stdout", "telegram", "webhook"}:
-            cfg["alerts"]["backend"] = chosen
-            break
-        ui.warning("Choose one of: stdout, telegram, webhook.")
+    cfg["alerts"]["backend"] = _prompt_choice(
+        "Alert backend", (("stdout", "stdout"), ("telegram", "Telegram"), ("webhook", "Webhook")),
+        cfg["alerts"]["backend"],
+    )
 
     if cfg["alerts"]["backend"] == "telegram":
+        saved_id = cfg["alerts"]["telegram_chat_id"]
+        saved_destination = "group" if saved_id.startswith("-") else "private"
+        destination = _prompt_choice(
+            "Telegram destination", (("private", "Private chat"), ("group", "Group")), saved_destination
+        )
+        if destination == "private":
+            ui.note("Open your bot in Telegram and send /start or a message before testing delivery.")
+            ui.note("Use your positive numeric private chat ID.")
+        else:
+            ui.note("Add your bot to the target group and allow it to send messages before testing delivery.")
+            ui.note("Bare supergroup ID: 4465655899 -> -1004465655899; the -100 prefix is added automatically.")
+            ui.note("A complete negative group ID is kept as entered, including legacy basic-group IDs.")
         cfg["alerts"]["telegram_bot_token"] = _prompt_text(
             "Telegram bot token", cfg["alerts"]["telegram_bot_token"], secret=True, required=True
         )
-        cfg["alerts"]["telegram_chat_id"] = _prompt_text(
-            "Telegram chat ID", cfg["alerts"]["telegram_chat_id"], required=True
+        chat_id = _prompt_text(
+            "Telegram chat ID", saved_id if destination == saved_destination else "", required=True,
+            validator=lambda value: normalize_telegram_chat_id(value, destination),
         )
+        cfg["alerts"]["telegram_chat_id"] = normalize_telegram_chat_id(chat_id, destination)
+        ui.detail("Destination", f"{destination}: {cfg['alerts']['telegram_chat_id']}")
     elif cfg["alerts"]["backend"] == "webhook":
         while True:
             cfg["alerts"]["webhook_url"] = _prompt_text(
@@ -3412,6 +3446,7 @@ def install(non_interactive: bool = False, auto_install_deps: bool = False, forc
     ui.section("Useful commands")
     ui.detail("Status", f"systemctl status {NAME}")
     ui.detail("Logs", f"journalctl -u {NAME} -f")
+    ui.detail("Filter logs", f"{sys.executable} {INSTALL_ROOT}/monitor.py logs")
     ui.detail("Restart", f"sudo systemctl restart {NAME}")
     ui.write()
     return 0
@@ -4534,7 +4569,10 @@ def main() -> int:
     """CLI entry point for `install`, `uninstall`, `run`, `check`, `test-alert`, and `selftest`."""
     ensure_standard_path()
     parser = argparse.ArgumentParser(description="Low-noise Linux host monitoring agent")
-    parser.add_argument("command", choices=("install", "uninstall", "run", "check", "test-alert", "selftest"))
+    parser.add_argument("command", choices=("install", "uninstall", "run", "check", "test-alert", "logs", "selftest"))
+    parser.add_argument("--levels", help="logs: comma-separated severities, e.g. WARNING,ERROR")
+    parser.add_argument("--lines", type=int, default=100, help="logs: recent journal records to inspect (default: 100)")
+    parser.add_argument("--follow", action="store_true", help="logs: follow new records")
     parser.add_argument(
         "-y",
         "--yes",
@@ -4560,6 +4598,20 @@ def main() -> int:
 
     if args.command == "selftest":
         return run_selftest()
+
+    if args.command == "logs":
+        if __package__:
+            from .cli import monitor_main
+        else:
+            # Direct execution puts auto_monitoring/ on sys.path, not its parent.
+            sys.path.insert(0, str(PROJECT_ROOT))
+            from auto_monitoring.cli import monitor_main
+        log_args = ["logs", "--lines", str(args.lines)]
+        if args.levels is not None:
+            log_args.extend(["--levels", args.levels])
+        if args.follow:
+            log_args.append("--follow")
+        return monitor_main(log_args)
 
     try:
         if args.command == "install":

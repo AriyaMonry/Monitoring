@@ -8,6 +8,7 @@ import os
 import sys
 
 from . import runtime
+from . import logs
 from .terminal import TerminalUI
 
 
@@ -23,10 +24,26 @@ def _parser(description: str, commands: tuple[str, ...]) -> argparse.ArgumentPar
 
 
 def monitor_main(argv: list[str] | None = None) -> int:
-    """Run monitoring-only commands: ``run``, ``check`` and ``test-alert``."""
+    """Run monitoring commands and review selected application log severities."""
     runtime.ensure_standard_path()
-    parser = _parser("Low-noise Linux host monitoring agent", ("run", "check", "test-alert"))
+    parser = _parser("Low-noise Linux host monitoring agent", ("run", "check", "test-alert", "logs"))
+    parser.add_argument(
+        "--levels", type=logs.parse_levels,
+        help="logs: exact comma-separated levels, e.g. WARNING,ERROR; otherwise select interactively.",
+    )
+    parser.add_argument(
+        "--lines", type=int,
+        help="logs: inspect the last 1..10000 journal entries (default: 100).",
+    )
+    parser.add_argument("--follow", action="store_true", help="logs: keep watching new entries.")
     args = parser.parse_args(argv)
+
+    if args.command == "logs":
+        if args.lines is not None and not 1 <= args.lines <= 10000:
+            parser.error("--lines must be between 1 and 10000")
+        return logs.view_logs(args.levels, args.lines if args.lines is not None else 100, args.follow)
+    if args.levels is not None or args.lines is not None or args.follow:
+        parser.error("--levels, --lines and --follow require the logs command")
 
     try:
         cfg = runtime.load_config(runtime.CONFIG_PATH, required=True)

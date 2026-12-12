@@ -17,6 +17,7 @@ from .runtime import (
     dict_from_parser,
     load_config,
     merge_config,
+    normalize_telegram_chat_id,
     validate_config,
     write_config,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "dict_from_parser",
     "load_config",
     "merge_config",
+    "normalize_telegram_chat_id",
     "validate_config",
     "write_config",
 ]

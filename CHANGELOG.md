@@ -5,6 +5,14 @@ All notable changes to Auto-Monitoring are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Keyboard radio menus for fixed installer choices, including private/group
+  Telegram destinations, with numbered prompts on plain terminals.
+- Automatic `-100` expansion for bare supergroup IDs, preservation of complete
+  negative IDs, and bot setup guidance for private chats and groups.
+- `monitor.py logs` with checkbox selection of exact Python severities,
+  `--levels`, `--lines`, and `--follow`; traceback continuations remain visible.
+
 ### Changed
 - Reworked the README opening around the agent's distinctive capabilities,
   followed by a concise Quick Start and dedicated Linux distribution and

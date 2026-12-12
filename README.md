@@ -47,6 +47,11 @@ sudo python3 install.py install
 
 The terminal installer uses English throughout, with numbered progress stages,
 grouped configuration prompts, and a final service summary with useful commands.
+Fixed choices (yes/no, log level, alert backend, and Telegram destination) use
+radio menus: move with Up/Down and press Enter to accept. Log review supports
+checkboxes: Space toggles an item and Enter accepts the selection. Plain or
+redirected terminals offer numbered choices instead; names also work, and
+multiple log levels can be entered as comma-separated numbers or names.
 Color is enabled on supported interactive terminals; set `NO_COLOR=1` or
 `TERM=dumb` for plain text. Redirected output is also plain text. The interface
 uses only Bash and the Python standard library, with no terminal UI packages.
@@ -123,6 +128,7 @@ For a local checkout, use `sudo python3 install.py install -y --auto-install-dep
 | `monitor.py run` | Start the monitoring daemon; used by the systemd unit |
 | `monitor.py check` | Run one cycle and exit; root runs drop to the service user |
 | `monitor.py test-alert` | Send one test alert through the configured backend |
+| `monitor.py logs` | Select multiple application log levels to review from the service journal |
 | `python3 -m unittest discover -v` | Run the isolated test files under `tests/` |
 
 The old `Auto-Monitoring.py` path remains as a compatibility launcher. Use `monitor.py` for monitoring and `install.py` for installation.
@@ -185,9 +191,26 @@ We built this agent to respect your sleep. It uses stateful tracking to filter o
 
 All configuration options are available in the interactive installer and saved to `/etc/auto-monitoring/config.ini`. This includes feature switches, thresholds, monitoring intervals and filters, the log level, and credentials for the selected Telegram or Webhook backend. Host information is detected automatically. Invalid answers are re-prompted, and required credentials must be supplied before setup continues.
 
-Run `sudo python3 install.py install` again to reuse or change saved settings. When asked `Change saved configuration?`, press Enter or answer `no` to continue with the saved settings; answer `yes` to edit them. During editing, Enter preserves each saved value, including hidden tokens. For optional interface/port ignore lists and the Webhook bearer token, enter `-` to clear the saved value. Configuration is saved when installation applies the settings; cancelling the prompts leaves the existing file unchanged. Service starts and unattended installation with `-y` reuse saved configuration without prompting.
+Run `sudo python3 install.py install` again to reuse or change saved settings. When asked `Change saved configuration?`, press Enter to keep the default No, or select Yes to edit them. During editing, Enter preserves each saved value, including hidden tokens. For optional interface/port ignore lists and the Webhook bearer token, enter `-` to clear the saved value. Configuration is saved when installation applies the settings; cancelling the prompts leaves the existing file unchanged. Service starts and unattended installation with `-y` reuse saved configuration without prompting.
 
 A safe, secret-free template is available at `config.example.ini`. You can also edit the configuration file directly. The file is re-read **every monitoring cycle** — edits apply without restarting the service.
+
+### Telegram destination
+
+Select **Private chat** or **Group** before entering the chat ID:
+
+* **Private chat:** open your bot in Telegram and send `/start` or a message
+  before testing delivery. Enter your positive numeric private chat ID.
+* **Group:** add the bot to the target group and allow it to send messages.
+  Entering a bare supergroup ID such as `4465655899` automatically saves
+  `-1004465655899`. An already complete negative ID is preserved, so `-100`
+  is never added twice. Legacy basic-group IDs such as `-123456` are also
+  preserved when entered in full.
+
+The installer displays the resulting destination before the delivery test.
+Changing between Private chat and Group requires entering the new destination
+ID; the previous destination's ID is not reused. Saved configurations already
+contain the complete `telegram_chat_id`; unattended installations reuse it.
 
 ### Resource Thresholds
 
@@ -272,15 +295,30 @@ execution and `systemd`:
 Useful diagnostic commands:
 
 ```bash
+# Select multiple levels interactively (WARNING and ERROR selected initially)
+sudo python3 /opt/auto-monitoring/monitor.py logs
+
+# Follow exactly WARNING and ERROR without prompting
+sudo python3 /opt/auto-monitoring/monitor.py logs --levels WARNING,ERROR --lines 200 --follow
+
 # Follow all monitor logs
 journalctl -u auto-monitoring -f -o short-iso
-
-# Show only warnings and errors from this service
-journalctl -u auto-monitoring -p warning..alert --since "1 hour ago"
-
-# Show the last crash traceback
-journalctl -u auto-monitoring -p err..alert -n 100 --no-pager
 ```
+
+`monitor.py logs` filters the Python severity recorded in each message and
+keeps traceback continuation lines with the originating process. The service
+writes formatted stderr, so journal priority filters (`journalctl -p`) do not
+reliably distinguish its Python log levels. `--lines` limits the recent journal
+entries inspected **before** severity filtering (100 by default, up to 10000).
+If that history starts in the middle of a traceback, lines before its severity
+header cannot be classified; increase `--lines` to include the complete record.
+The selected levels are exact: include `CRITICAL` to see critical exceptions.
+Without a terminal, omitting `--levels` uses WARNING and ERROR without prompting.
+This command works even if the monitoring configuration is missing or invalid;
+the caller still needs journal read permission (use sudo when needed).
+
+The installation's **Log level** choice remains the minimum severity to
+record. Reviewing logs cannot recover messages excluded by that threshold.
 
 The test alert and `monitor.py check` commands also report command failures to
 the same logger before returning a non-zero exit code.

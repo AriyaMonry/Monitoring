@@ -2,7 +2,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from auto_monitoring.config import default_config, load_config, validate_config, write_config
+from auto_monitoring.config import (
+    default_config, load_config, normalize_telegram_chat_id, validate_config, write_config,
+)
 
 
 class ConfigTests(unittest.TestCase):
@@ -28,6 +30,28 @@ class ConfigTests(unittest.TestCase):
         cfg["alerts"].update({"backend": "webhook", "webhook_url": "file:///etc/passwd"})
         with self.assertRaises(ValueError):
             validate_config(cfg)
+
+    def test_telegram_ids_are_normalized_for_selected_destination(self) -> None:
+        cases = (
+            ("4465655899", "group", "-1004465655899"),
+            (" -1004465655899 ", "group", "-1004465655899"),
+            ("-123", "group", "-123"),
+            ("7654321", "private", "7654321"),
+        )
+        for supplied, destination, expected in cases:
+            with self.subTest(supplied=supplied, destination=destination):
+                self.assertEqual(normalize_telegram_chat_id(supplied, destination), expected)
+
+    def test_invalid_telegram_ids_and_destination_are_rejected(self) -> None:
+        cases = (
+            ("", "private"), ("0", "private"), ("-0", "group"),
+            ("-123", "private"), ("@group", "group"), ("1.5", "group"),
+            ("+123", "private"), ("123 456", "group"), ("123", "channel"),
+        )
+        for supplied, destination in cases:
+            with self.subTest(supplied=supplied, destination=destination):
+                with self.assertRaises(ValueError):
+                    normalize_telegram_chat_id(supplied, destination)
 
 
 if __name__ == "__main__":

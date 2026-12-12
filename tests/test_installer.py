@@ -1092,12 +1092,84 @@ class ConfigPromptTests(unittest.TestCase):
     def test_telegram_requires_token_and_chat_id_before_continuing(self):
         cfg = self.prompt(responses={
             "Alert backend": ["telegram"],
+            "Telegram destination": ["group"],
             "Telegram chat ID": ["", "-123456"],
         }, secrets=["", "test-token"])
         self.assertEqual(cfg["alerts"]["telegram_bot_token"], "test-token")
         self.assertEqual(cfg["alerts"]["telegram_chat_id"], "-123456")
         self.assertIn("Telegram bot token is required", self.output.getvalue())
         self.assertIn("Telegram chat ID is required", self.output.getvalue())
+
+    def test_telegram_bare_group_id_gets_supergroup_prefix_and_guidance(self):
+        cfg = self.prompt(responses={
+            "Alert backend": ["telegram"],
+            "Telegram destination": ["group"],
+            "Telegram chat ID": ["4465655899"],
+        }, secrets=["group-token"])
+        self.assertEqual(cfg["alerts"]["telegram_chat_id"], "-1004465655899")
+        output = self.output.getvalue()
+        self.assertIn("Add your bot to the target group", output)
+        self.assertIn("allow it to send messages", output)
+        self.assertIn("-1004465655899", output)
+
+    def test_telegram_private_chat_requires_positive_id_and_start_guidance(self):
+        cfg = self.prompt(responses={
+            "Alert backend": ["telegram"],
+            "Telegram destination": ["private"],
+            "Telegram chat ID": ["-123", "7654321"],
+        }, secrets=["private-token"])
+        self.assertEqual(cfg["alerts"]["telegram_chat_id"], "7654321")
+        output = self.output.getvalue()
+        self.assertIn("send /start", output)
+        self.assertIn("Private chat IDs must be positive", output)
+
+    def test_telegram_full_group_id_is_not_double_prefixed(self):
+        cfg = self.prompt(responses={
+            "Alert backend": ["telegram"],
+            "Telegram destination": ["group"],
+            "Telegram chat ID": ["-1004465655899"],
+        }, secrets=["group-token"])
+        self.assertEqual(cfg["alerts"]["telegram_chat_id"], "-1004465655899")
+
+    def test_switching_saved_group_to_private_does_not_reuse_negative_id(self):
+        existing = runtime.default_config()
+        existing["alerts"].update(
+            backend="telegram", telegram_bot_token="saved-token", telegram_chat_id="-1004465655899"
+        )
+        cfg = self.prompt(existing, responses={
+            "Alert backend": ["telegram"],
+            "Telegram destination": ["private"],
+            "Telegram chat ID": ["", "123456"],
+        }, secrets=[""])
+        self.assertEqual(cfg["alerts"]["telegram_chat_id"], "123456")
+        self.assertEqual(existing["alerts"]["telegram_chat_id"], "-1004465655899")
+        self.assertIn("Telegram chat ID is required", self.output.getvalue())
+
+    def test_switching_saved_private_to_group_requires_new_id_and_round_trips(self):
+        existing = runtime.default_config()
+        existing["alerts"].update(
+            backend="telegram", telegram_bot_token="saved-token", telegram_chat_id="123456"
+        )
+        cfg = self.prompt(existing, responses={
+            "Telegram destination": ["group"],
+            "Telegram chat ID": ["", "4465655899"],
+        }, secrets=[""])
+        self.assertEqual(cfg["alerts"]["telegram_chat_id"], "-1004465655899")
+        self.assertEqual(existing["alerts"]["telegram_chat_id"], "123456")
+        self.assertIn("Telegram chat ID is required", self.output.getvalue())
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.ini"
+            runtime.write_config(cfg, path)
+            self.assertEqual(runtime.load_config(path), cfg)
+
+    def test_invalid_telegram_group_ids_retry_before_saving(self):
+        cfg = self.prompt(responses={
+            "Alert backend": ["telegram"],
+            "Telegram destination": ["group"],
+            "Telegram chat ID": ["0", "-0", "@some-group", "12.5", "4465655899"],
+        }, secrets=["group-token"])
+        self.assertEqual(cfg["alerts"]["telegram_chat_id"], "-1004465655899")
+        self.assertEqual(self.output.getvalue().count("must be a non-zero numeric ID"), 4)
 
     def test_webhook_retries_empty_and_invalid_urls(self):
         cfg = self.prompt(responses={

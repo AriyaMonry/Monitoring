@@ -2,8 +2,11 @@
 
 import io
 import os
+import select
 import subprocess
 import sys
+import termios
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -98,6 +101,173 @@ class TerminalTests(unittest.TestCase):
         self.assertIn("state schema v", result.stdout)
         self.assertNotIn("ImportError", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
+
+
+class SelectorTests(unittest.TestCase):
+    choices = (("telegram", "Telegram"), ("webhook", "Webhook"), ("stdout", "Local output"))
+
+    def setUp(self):
+        self.output = io.StringIO()
+        self.ui = TerminalUI(self.output)
+
+    def test_plain_selection_accepts_number_name_and_default(self):
+        for answer, expected in (("2", "webhook"), ("TeLeGrAm", "telegram"), ("", "stdout"), ("Local output", "stdout")):
+            with self.subTest(answer=answer):
+                chosen = self.ui.select("Alert backend", self.choices, "stdout", input_fn=lambda prompt: answer)
+                self.assertEqual(chosen, expected)
+        output = self.output.getvalue()
+        self.assertIn("1. ( ) Telegram", output)
+        self.assertIn("3. (o) Local output", output)
+        self.assertNotIn("\033", output)
+
+    def test_plain_selection_retries_bad_input_and_preserves_boolean_aliases(self):
+        answer = mock.Mock(side_effect=["maybe", "9" * 5000, "0"])
+        chosen = self.ui.select(
+            "Enable check?", (("yes", "Yes"), ("no", "No")), "yes",
+            input_fn=answer, aliases={"1": "yes", "0": "no", "on": "yes", "off": "no"},
+        )
+        self.assertEqual(chosen, "no")
+        self.assertEqual(answer.call_count, 3)
+        self.assertIn("Choose an option number or name", self.output.getvalue())
+
+    def test_multiselect_accepts_mixed_numbers_and_names_in_choice_order(self):
+        chosen = self.ui.multiselect(
+            "Log levels", (("INFO", "Info"), ("WARNING", "Warning"), ("ERROR", "Error")), ["ERROR"],
+            input_fn=lambda prompt: "3, warning,2",
+        )
+        self.assertEqual(chosen, ["WARNING", "ERROR"])
+        output = self.output.getvalue()
+        self.assertIn("1. [ ] Info", output)
+        self.assertIn("3. [x] Error", output)
+        self.assertNotIn("\033", output)
+
+    def test_multiselect_retries_unknown_and_empty_selections(self):
+        answer = mock.Mock(side_effect=["", "1,missing", "1,", "2"])
+        chosen = self.ui.multiselect("Checks", self.choices, [], input_fn=answer)
+        self.assertEqual(chosen, ["webhook"])
+        self.assertEqual(answer.call_count, 4)
+
+    def test_multiselect_enter_preserves_defaults_without_changing_input(self):
+        defaults = ["webhook", "telegram"]
+        chosen = self.ui.multiselect("Checks", self.choices, defaults, input_fn=lambda prompt: "")
+        self.assertEqual(chosen, ["telegram", "webhook"])
+        self.assertEqual(defaults, ["webhook", "telegram"])
+
+    def test_fallback_propagates_cancellation(self):
+        for error in (EOFError, KeyboardInterrupt):
+            with self.subTest(error=error):
+                with self.assertRaises(error):
+                    self.ui.select("Backend", self.choices, "stdout", input_fn=mock.Mock(side_effect=error))
+
+    def with_terminal(self, operation, keys):
+        master, slave = os.openpty()
+        try:
+            with os.fdopen(os.dup(slave), "r", encoding="utf8") as stdin, \
+                 os.fdopen(slave, "w", encoding="utf8") as stdout:
+                before = termios.tcgetattr(stdin.fileno())
+                def read_key(fd):
+                    current = termios.tcgetattr(fd)
+                    self.assertFalse(current[3] & termios.ECHO)
+                    self.assertFalse(current[3] & termios.ICANON)
+                    key = next(keys)
+                    if isinstance(key, BaseException):
+                        raise key
+                    return key
+                with mock.patch.dict(os.environ, {"TERM": "xterm", "NO_COLOR": "1"}, clear=True), \
+                     mock.patch("sys.stdin", stdin), \
+                     mock.patch.object(TerminalUI, "_read_key", side_effect=read_key):
+                    try:
+                        result = operation(TerminalUI(stdout))
+                    finally:
+                        self.assertEqual(termios.tcgetattr(stdin.fileno()), before)
+                        # PTY writes can be split across reads, especially when
+                        # the cancellation path restores the cursor immediately
+                        # before the test drains the master side. Collect all
+                        # bytes until the descriptor has been idle briefly.
+                        os.set_blocking(master, False)
+                        output_bytes = bytearray()
+                        deadline = time.monotonic() + 1.0
+                        while time.monotonic() < deadline:
+                            ready, _, _ = select.select([master], [], [], 0.05)
+                            if not ready:
+                                if output_bytes:
+                                    break
+                                continue
+                            try:
+                                chunk = os.read(master, 8192)
+                            except BlockingIOError:
+                                continue
+                            if not chunk:
+                                break
+                            output_bytes.extend(chunk)
+                        output = output_bytes.decode("utf8")
+                        self.assertIn("\033[?25l", output)
+                        self.assertIn("\033[?25h", output)
+                    return result
+        finally:
+            os.close(master)
+
+    def test_native_radio_uses_arrows_and_restores_terminal(self):
+        chosen = self.with_terminal(
+            lambda ui: ui.select("Backend", self.choices, "telegram"), iter(["\x1b[B", "\n"]),
+        )
+        self.assertEqual(chosen, "webhook")
+
+    def test_native_checkboxes_toggle_several_items(self):
+        chosen = self.with_terminal(
+            lambda ui: ui.multiselect("Checks", self.choices, ["telegram"]),
+            iter(["\x1b[B", " ", "j", " ", "\n"]),
+        )
+        self.assertEqual(chosen, ["telegram", "webhook", "stdout"])
+
+    def test_native_checkboxes_require_an_item(self):
+        chosen = self.with_terminal(
+            lambda ui: ui.multiselect("Checks", self.choices, ["telegram"]),
+            iter([" ", "\n", "j", " ", "\n"]),
+        )
+        self.assertEqual(chosen, ["webhook"])
+
+    def test_native_cancellation_restores_terminal_and_cursor(self):
+        for error in (EOFError(), KeyboardInterrupt(), OSError("read failed")):
+            with self.subTest(error=type(error)), self.assertRaises(type(error)):
+                self.with_terminal(lambda ui: ui.select("Backend", self.choices, "telegram"), iter([error]))
+
+    def test_native_setup_failure_falls_back_to_plain_input(self):
+        master, slave = os.openpty()
+        try:
+            with os.fdopen(os.dup(slave), "r", encoding="utf8") as stdin, \
+                 os.fdopen(slave, "w", encoding="utf8") as stdout, \
+                 mock.patch("sys.stdin", stdin), \
+                 mock.patch.dict(os.environ, {"TERM": "xterm"}, clear=True), \
+                 mock.patch("auto_monitoring.terminal.tty.setcbreak", side_effect=termios.error("not available")):
+                before = termios.tcgetattr(stdin.fileno())
+                chosen = TerminalUI(stdout).select("Backend", self.choices, "stdout", input_fn=lambda prompt: "1")
+                self.assertEqual(chosen, "telegram")
+                self.assertEqual(termios.tcgetattr(stdin.fileno()), before)
+        finally:
+            os.close(master)
+
+    def test_arrow_parser_does_not_consume_the_following_enter(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, b"\x1b[B\n")
+            self.assertEqual(TerminalUI._read_key(read_fd), "\x1b[B")
+            self.assertEqual(TerminalUI._read_key(read_fd), "\n")
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
+
+    def test_eof_and_interrupt_bytes_cancel_keyboard_input(self):
+        read_fd, write_fd = os.pipe()
+        try:
+            os.write(write_fd, b"\x04\x03")
+            with self.assertRaises(EOFError):
+                TerminalUI._read_key(read_fd)
+            with self.assertRaises(KeyboardInterrupt):
+                TerminalUI._read_key(read_fd)
+        finally:
+            os.close(read_fd)
+            os.close(write_fd)
 
 
 if __name__ == "__main__":
